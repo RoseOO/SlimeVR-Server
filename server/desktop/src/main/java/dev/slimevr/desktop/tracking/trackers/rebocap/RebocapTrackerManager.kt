@@ -96,12 +96,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	@Volatile
 	private var tapSuppressUntil = 0L
 
-	// ---- Node-ID change state (0x23 authenticated write, see analysis/decomp_nodeid_auth_report.md) ----
+	// ---- Node-ID change state (0x23 normal variant + CRC-16 at body[30..31]; verified live on fw v19) ----
 	private class NodeIdJob(val oldId: Int, val newId: Int, val chipId: ByteArray, val startMs: Long) {
 		@Volatile
-		var phase: Int = 0 // 0 = CHECK-2 sweep, 1 = waiting for tracker confirmation, 2 = done
+		var phase: Int = 0 // 0 = sending change frames, 1 = waiting for tracker confirmation, 2 = done
 		@Volatile
-		var sweepX: Int = 0
+		var sent: Int = 0
 		@Volatile
 		var lastMessage: String = ""
 		@Volatile
@@ -127,7 +127,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			nodeIdJob = NodeIdJob(oldId, newId, chip, System.currentTimeMillis())
 			nodeIdResult = null
 			val job = nodeIdJob!!
-			job.lastMessage = "starting CHECK-2 sweep"
+			job.lastMessage = "sending node ID change frame"
 			job.nextSendAt = System.currentTimeMillis()
 		}
 		LogManager.info("[Rebocap] Node ID change requested: $oldId -> $newId")
@@ -141,10 +141,10 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			val sb = StringBuilder("{")
 			sb.append("\"busy\":").append(job != null)
 			if (job != null) {
-				val phase = if (job.phase == 0) "CHECK-2 sweep ${job.sweepX}/255" else "waiting for tracker confirmation"
+				val phase = if (job.phase == 0) "sending ID change frame" else "waiting for tracker confirmation"
 				sb.append(",\"oldId\":").append(job.oldId)
 					.append(",\"newId\":").append(job.newId)
-					.append(",\"sweepX\":").append(job.sweepX)
+					.append(",\"sweepX\":0")
 					.append(",\"phase\":\"$phase\"")
 					.append(",\"message\":\"${job.lastMessage.replace("\"", "'")}\"")
 			}
@@ -152,7 +152,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			if (res == null) {
 				sb.append("null")
 			} else {
-				sb.append("{\"oldId\":${res.oldId},\"newId\":${res.newId},\"ok\":${res.ok},\"sweepX\":${res.sweepX},\"message\":\"${res.message.replace("\"", "'")}\"}")
+				sb.append("{\"oldId\":${res.oldId},\"newId\":${res.newId},\"ok\":${res.ok},\"sweepX\":0,\"message\":\"${res.message.replace("\"", "'")}\"}")
 			}
 			sb.append("}")
 			return sb.toString()
@@ -165,22 +165,18 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		if (job.phase == 2) return
 		if (now < job.nextSendAt) return
 		if (job.phase == 0) {
-			if (job.sweepX >= 256) {
+			// Send the single verified 0x23 frame a few times for reliability.
+			dongle.write(RebocapMessages.nodeIdChange(job.oldId, job.newId))
+			job.sent++
+			if (job.sent >= 3) {
 				job.phase = 1
-				job.finishAt = now + 500L
+				job.finishAt = now + 1500L
 				job.lastMessage = "waiting for tracker confirmation"
-				return
+			} else {
+				job.nextSendAt = now + 70L
 			}
-			// Tracker-addressed host frames (body[3] < 0xC8) are forwarded verbatim by the
-			// dongle's generic RF path; no dongle host-node change is needed (its 0x23
-			// handler is a local-only, one-shot 0xC8 -> X command).
-			val x = job.sweepX
-			dongle.write(RebocapMessages.nodeIdSigned(job.oldId, job.newId, job.chipId, x, nextMsg()))
-			job.sweepX = x + 1
-			job.lastMessage = "CHECK-2 sweep byte $x/255"
-			job.nextSendAt = now + 25L
 		} else if (job.phase == 1) {
-			if (now >= job.finishAt) finishNodeIdJob(job, false, -1)
+			if (now >= job.finishAt) finishNodeIdJob(job, false, 0)
 		}
 	}
 
@@ -190,11 +186,11 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			nodeIdJob = null
 			job.phase = 2
 			val msg = if (ok) {
-				"node ID changed: ${job.oldId} -> ${job.newId} (CHECK-2 byte $sweepX accepted)"
+				"node ID changed: ${job.oldId} -> ${job.newId}"
 			} else {
-				"no confirmation after 256 CHECK-2 candidates; tracker ID unchanged (tracker verify may not be plain chip-ID equality)"
+				"no confirmation from node ${job.newId}; tracker ID unchanged (is the target powered on, and is the new ID free?)"
 			}
-			nodeIdResult = NodeIdResult(job.oldId, job.newId, ok, msg, sweepX)
+			nodeIdResult = NodeIdResult(job.oldId, job.newId, ok, msg, 0)
 			LogManager.info("[Rebocap] Node ID change ${if (ok) "confirmed" else "failed"}: $msg")
 		}
 		if (ok) {
@@ -216,13 +212,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		}
 	}
 
-	/** Called when a 0x09/0x19 chip-id frame arrives: detects the new node ID during a sweep. */
+	/** Called when a 0x09/0x19 chip-id frame arrives: detects the tracker under its new node ID. */
 	private fun handleNodeIdFrame(node: Int, pad: ByteArray) {
 		val job = synchronized(nodeIdLock) { nodeIdJob } ?: return
 		if (job.phase != 1) return
 		if (node != job.newId || !pad.contentEquals(job.chipId)) return
-		val acceptedX = (job.sweepX - 1).coerceAtLeast(0)
-		finishNodeIdJob(job, true, acceptedX)
+		finishNodeIdJob(job, true, 0)
 	}
 
 	// Optional per-tracker LED colours, read from %APPDATA%/dev.slimevr.SlimeVR/rebocap-rgb.txt
@@ -750,7 +745,8 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					ex.close()
 				}
 			}
-			// Node-ID change over the air (authenticated 0x23 write + dongle host-node dance).
+			// Node-ID change over the air: normal 0x23 command variant with CRC-16 at body[30..31]
+			// (verified live on firmware v19: node 7 -> 8 -> 7, persisted in tracker flash).
 			//   GET  /rebocap/nodeid                       -> {"busy":..,"phase":..,"message":..,"result":..}
 			//   POST /rebocap/nodeid?node=OLD&new=NEW      -> starts the change (persists on tracker + dongle!)
 			server.createContext("/rebocap/nodeid") { ex ->

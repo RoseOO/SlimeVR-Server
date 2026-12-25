@@ -21,7 +21,7 @@ This fork of [SlimeVR-Server](https://github.com/SlimeVR/SlimeVR-Server) adds na
   - AHRS mode / anti-magnetic strength HTTP endpoints (see below)
 - **Home-screen "Rebocap calibration (all trackers)" panel**: runs gyro or magnetometer calibration on all connected Rebocap trackers at once.
 - **Tap gestures**: SlimeVR's accelerometer-based tap resets work with Rebocap trackers (defaults: 2 taps on chest = yaw reset, 3 taps on left upper leg = full reset, 3 taps on right upper leg = mounting reset; see SlimeVR tap settings). `TapDetection` also logs detected taps to the server log.
-- **Node-ID change** (advanced/experimental): UI + API to change a tracker's node ID over RF using the authenticated `0x23` command (`body[3]=old_id`, `body[16..31]=chip_id`, sweeping `body[9]` for the CHECK-2 byte). **Not yet confirmed on hardware**: a full sweep (both direct and with an earlier dongle prep step) did not change node 7 in testing; the verify callee is outside the decrypted firmware, so the signature may not be plain chip-ID equality. See the RE repo's `decomp_nodeid_auth_debug.md`.
+- **Node-ID change**: UI + API to change a tracker's node ID over RF using the working `0x23` normal-variant command (CRC-16/CCITT-FALSE at `body[30..31]` over `body[0], body[2..5], body[10..29]`, additive checksum at `body[15]`, `body[14]=new_id`). Verified live on firmware v19: node 7 → 8 → 7, with the tracker appearing under the new ID and the change persisted in tracker flash (also updates the RF TDMA slot). The old `0xAE` signed variant is a different, authenticated path and is not needed.
 
 ## Local control API (127.0.0.1:21111)
 
@@ -35,7 +35,7 @@ This fork of [SlimeVR-Server](https://github.com/SlimeVR/SlimeVR-Server) adds na
 | `GET /rebocap/calibration` | active calibration task + last results |
 | `POST /rebocap/ahrs?node=N&mode=0..4` / `&legacy=0|1` | AHRS merge mode / legacy selector |
 | `POST /rebocap/antimag?node=N&value=1..40` | anti-magnetic strength (after a SlimeVR-side mag calibration) |
-| `GET /rebocap/nodeid` / `POST /rebocap/nodeid?node=OLD&new=NEW` | experimental node-ID change status/start (sends signed `0x23` frames directly to the tracker; no dongle host-node change) |
+| `GET /rebocap/nodeid` / `POST /rebocap/nodeid?node=OLD&new=NEW` | change a tracker's node ID over RF (`0x23` normal variant + CRC-16; verified live; picks new TDMA slot and persists to flash) |
 | `POST /rebocap/power?node=N\|−1&action=off\|restart\|wake\|activate` | tracker power controls (`off` = full shutdown, needs physical button to turn on; `wake` = heartbeat + `0x20` activate) |
 | `POST /rebocap/rfpower?node=N\|−1&value=0..18` | RF transmit power (wire = 28 − value; default 10) |
 | `POST /rebocap/dump?seconds=15` | dump raw dongle frames to `%TEMP%\rebocap_dump.txt` |

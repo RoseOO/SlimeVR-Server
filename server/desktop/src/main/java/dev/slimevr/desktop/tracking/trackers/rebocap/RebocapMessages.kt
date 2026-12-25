@@ -192,34 +192,32 @@ object RebocapMessages {
 		return wrap(b)
 	}
 
+	private val NODE_ID_CRC_INDICES: IntArray by lazy { intArrayOf(0, 2, 3, 4, 5) + (10..29).toList().toIntArray() }
+
 	/**
-	 * Authenticated node-ID change frame (body[0] = 0x23), sent directly to the tracker.
-	 * body[3] = old ID (< 0xC8, so the dongle's generic RF path forwards the body
-	 * verbatim; its local-only 0x23 host-node handler is not involved),
-	 * body[9] = CHECK-2 sweep byte, body[10] = 0xAE, body[11] = 0xEF,
-	 * body[14] = new ID, body[15] = (0x23 + sum(body[2..14])) & 0xFF,
-	 * body[16..31] = the node's 16-byte chip id (the whitening pad from 0x09/0x19).
+	 * Node-ID change frame (body[0] = 0x23), the "normal" variant (body[10] != 0xAE).
+	 * Verified live on firmware v19 (node 7 -> 8 -> 7):
+	 *   body[0]=0x23, body[1]=0, body[2]=0, body[3]=old ID, body[4..9]=0,
+	 *   body[10..13]=0, body[14]=new ID, body[15]=(0x23 + sum(body[2..14])) & 0xFF,
+	 *   body[16..29]=0, body[30..31]=CRC-16/CCITT-FALSE over body bytes
+	 *   [0, 2, 3, 4, 5, 10..29], little-endian.
+	 * The dongle's generic path forwards it to the target tracker (body[3] < 0xC8);
+	 * the tracker applies it, recalcs its TDMA slot (newId+1)%15 and saves the record.
 	 */
-	fun nodeIdSigned(oldId: Int, newId: Int, chipId: ByteArray, sweepByte: Int, msgId: Int): ByteArray {
-		require(chipId.size == 16) { "chipId must be 16 bytes" }
+	fun nodeIdChange(oldId: Int, newId: Int): ByteArray {
 		val b = ByteArray(32)
 		b[0] = 0x23
 		b[1] = 0
-		b[2] = HOST_NODE.toByte()
+		b[2] = 0
 		b[3] = oldId.toByte()
-		val mid = 0x8000 or (msgId and 0x7FFF)
-		b[4] = (mid and 0xFF).toByte()
-		b[5] = ((mid ushr 8) and 0xFF).toByte()
-		b[9] = sweepByte.toByte()
-		b[10] = 0xAE.toByte()
-		b[11] = 0xEF.toByte()
-		b[12] = 0
-		b[13] = 0
+		b[10] = 0
 		b[14] = newId.toByte()
 		var sum = 0x23
 		for (i in 2..14) sum += (b[i].toInt() and 0xFF)
 		b[15] = (sum and 0xFF).toByte()
-		System.arraycopy(chipId, 0, b, 16, 16)
+		val crc = crc16(b, NODE_ID_CRC_INDICES)
+		b[30] = (crc and 0xFF).toByte()
+		b[31] = ((crc ushr 8) and 0xFF).toByte()
 		return wrap(b)
 	}
 
