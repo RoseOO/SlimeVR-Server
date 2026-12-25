@@ -912,6 +912,7 @@ export function TrackerSettingsPage() {
               </Typography>
               <Typography>
                 {tracker?.device?.hardwareInfo?.hardwareIdentifier || '--'}
+                {rebocapNode !== null ? ` (node ${rebocapNode})` : ''}
               </Typography>
             </div>
             <div className="flex justify-between">
