@@ -30,10 +30,12 @@ command) and are not supported until re-verified.
 - **Per-tracker RGB LED colour** in the SlimeVR tracker settings page (colour picker + Apply), persisted in `%APPDATA%\dev.slimevr.SlimeVR\rebocap-rgb.txt`.
 - **Identify button**: blinks a tracker's LED red/blue at ~4 Hz for 8 s, then restores the saved colour.
 - **Chip ID** shown in the Rebocap tracker settings card.
+- **Tracker-reported calibration parsing**: the periodic `0x0a` (offsets), `0x1a` (acc matrix), `0x2a` (gyro matrix + RF power) and `0x3a` (mag matrix + `mag_scale`) frames are decoded into offsets, 3×3 pos/neg matrices, `mag_scale`, legacy-AHRS flag and anti-mag wire value. Calibrated magnetometer values are used for the displayed µT; the tracker's stored calibration is shown in the Rebocap diagnostics panel and lets anti-magnetic strength work without first running a SlimeVR-side mag calibration. The format is documented in the RE repo's `docs/decomp_calib_frames.md`.
+- **Orientation reset**: per-tracker and all-tracker “Reset orientation” re-seeds the tracker's full orientation (level + heading) from its current accelerometer and magnetometer readings using `MsgSyncOrientation` (`0x07`, `body[11]=0x24`; `0x24` and `0x25` are identical on fw v19). Sends `acc_norm=1.0` and positive `mag_norm=1/|calibrated mag|` (fallback `2.0`); never zero/negative. RAM-only (not persisted), does not change calibration/AHRS mode, and does not halt/restart the tracker (it cancels a pending power action). See the RE repo's `docs/decomp_orientation_reset.md`.
 - **Calibration** in tracker settings:
   - gyro zero-bias calibration (hold tracker still)
   - magnetometer ellipsoid calibration (hard/soft iron; rotate tracker)
-  - AHRS mode / anti-magnetic strength HTTP endpoints (see below)
+  - AHRS mode / anti-magnetic strength controls (also available in the per-tracker “RF, AHRS & anti-magnetic” section)
 - **Home-screen "Rebocap calibration (all trackers)" panel**: runs gyro or magnetometer calibration on all connected Rebocap trackers at once.
 - **Tap gestures**: SlimeVR's accelerometer-based tap resets work with Rebocap trackers (defaults: 2 taps on chest = yaw reset, 3 taps on left upper leg = full reset, 3 taps on right upper leg = mounting reset; see SlimeVR tap settings). `TapDetection` also logs detected taps to the server log.
 - **Node-ID change**: UI + API to change a tracker's node ID over RF using the working `0x23` normal-variant command (CRC-16/CCITT-FALSE at `body[30..31]` over `body[0], body[2..5], body[10..29]`, additive checksum at `body[15]`, `body[14]=new_id`). Verified live on firmware v19: node 7 → 8 → 7, with the tracker appearing under the new ID and the change persisted in tracker flash (also updates the RF TDMA slot). The old `0xAE` signed variant is a different, authenticated path and is not needed.
@@ -44,12 +46,13 @@ command) and are not supported until re-verified.
 |---|---|
 | `GET /rebocap/rgb` | current RGB colours per node |
 | `POST /rebocap/rgb?node=N&r=R&g=G&b=B` | set a node's LED colour |
-| `GET /rebocap/status` | per-node mag (µT), battery %, RSSI, firmware, chip ID, linear accel, connection |
+| `GET /rebocap/status` | per-node mag (µT) + quality level (`magLevel` green/yellow/red, `magAverageUT`), tracker-reported calibration (offsets, matrices, `magScale`), battery %, RSSI, firmware, chip ID, linear accel, connection |
 | `POST /rebocap/identify?node=N&seconds=8` | blink red/blue |
 | `POST /rebocap/calibrate?type=gyro|mag&node=N|−1&seconds=S` | start calibration (node −1 = all trackers) |
 | `GET /rebocap/calibration` | active calibration task + last results |
 | `POST /rebocap/ahrs?node=N&mode=0..4` / `&legacy=0|1` | AHRS merge mode / legacy selector |
-| `POST /rebocap/antimag?node=N&value=1..40` | anti-magnetic strength (after a SlimeVR-side mag calibration) |
+| `POST /rebocap/antimag?node=N&value=1..40` | anti-magnetic strength (uses SlimeVR-side mag calibration if present, otherwise the tracker's own reported `magOffset`/`magScale`) |
+| `POST /rebocap/orientation?node=N\|-1` | reset orientation (`0x07`, `body[11]=0x24`, `acc_norm=1.0`, positive `mag_norm`); re-seeds full orientation from current acc+mag; RAM-only |
 | `GET /rebocap/nodeid` / `POST /rebocap/nodeid?node=OLD&new=NEW` | change a tracker's node ID over RF (`0x23` normal variant + CRC-16; verified live; picks new TDMA slot and persists to flash) |
 | `POST /rebocap/power?node=N\|−1&action=off\|restart\|wake\|activate` | tracker power controls (`off` = full shutdown, needs physical button to turn on; `wake` = heartbeat + `0x20` activate) |
 | `POST /rebocap/rfpower?node=N\|−1&value=0..18` | RF transmit power (wire = 28 − value; default 10) |

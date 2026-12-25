@@ -237,6 +237,13 @@ export function TrackerSettingsPage() {
     magLevel?: 'green' | 'yellow' | 'red';
     magAverageUT?: number;
     magUT?: number[];
+    accOffset?: number[];
+    gyroOffset?: number[];
+    magOffset?: number[];
+    magScale?: number;
+    accTransPos?: number[];
+    gyroTransPos?: number[];
+    magTransPos?: number[];
     magRaw?: number[];
     gyroRaw?: number[];
     rgbReported?: number[];
@@ -547,37 +554,40 @@ export function TrackerSettingsPage() {
           )}
 
           {rebocapNode !== null && (
-            <div className="flex flex-col bg-background-70 p-3 rounded-lg gap-2">
-              <Typography variant="section-title">
-                Rebocap LED colour
-              </Typography>
-              <div className="flex items-center gap-3">
+            <div className="flex flex-col bg-background-70 p-3 rounded-lg gap-3">
+              <Typography variant="section-title">Rebocap</Typography>
+
+              {/* LED colour + identify */}
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="color"
                   value={rebocapColor}
                   onChange={(e) => setRebocapColor(e.target.value)}
-                  className="h-9 w-16 cursor-pointer rounded border-0 bg-transparent p-0"
+                  className="h-8 w-12 cursor-pointer rounded border-0 bg-transparent p-0"
+                  title="LED colour"
                 />
                 <Typography>{rebocapColor.toUpperCase()}</Typography>
                 <button
                   type="button"
                   onClick={identifyRebocap}
-                  className="ml-auto bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
                 >
-                  Identify (blink)
+                  Identify
                 </button>
                 <button
                   type="button"
                   onClick={applyRebocapColor}
-                  className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
                 >
-                  Apply
+                  Apply LED
                 </button>
               </div>
+
+              {/* Key status */}
               {rebocapStatus && (
-                <div className="flex flex-col gap-1 pt-2 border-t border-background-50">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1">
                   <div className="flex justify-between gap-2">
-                    <Typography>Magnetometer</Typography>
+                    <Typography>Mag</Typography>
                     <Typography>
                       {rebocapStatus.magMagnitudeUT != null ? (
                         <span
@@ -599,11 +609,7 @@ export function TrackerSettingsPage() {
                               : undefined
                           }
                         >
-                          {`${rebocapStatus.magMagnitudeUT.toFixed(1)} µT (${(
-                            rebocapStatus.magUT ?? []
-                          )
-                            .map((v) => v.toFixed(1))
-                            .join(', ')} µT)`}
+                          {`${rebocapStatus.magMagnitudeUT.toFixed(1)} µT`}
                         </span>
                       ) : (
                         '--'
@@ -619,19 +625,11 @@ export function TrackerSettingsPage() {
                     </Typography>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <Typography>Signal (RSSI)</Typography>
+                    <Typography>RSSI</Typography>
                     <Typography>
                       {rebocapStatus.rssiDbm != null
                         ? `${rebocapStatus.rssiDbm} dBm`
                         : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-1">
-                    <Typography>Chip ID</Typography>
-                    <Typography>
-                      <span className="font-mono text-xs break-all">
-                        {rebocapStatus.chipId ?? '--'}
-                      </span>
                     </Typography>
                   </div>
                   <div className="flex justify-between gap-2">
@@ -642,221 +640,193 @@ export function TrackerSettingsPage() {
                         : '--'}
                     </Typography>
                   </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>MCU</Typography>
-                    <Typography>Telink TLSR9218 (B91, RISC-V)</Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>IMU</Typography>
-                    <Typography>ST LSM6DSR-family (WHO_AM_I 0x6B)</Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Magnetometer</Typography>
-                    <Typography>
-                      LIS2MDL/IIS2MDC (0xA1) or MMC3680KJ/3630KJ (0xA2)
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Rotation (w, x, y, z)</Typography>
-                    <Typography>
-                      {rebocapStatus.quat
-                        ? rebocapStatus.quat.map((v) => v.toFixed(3)).join(', ')
-                        : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Accel (total / linear / peak g)</Typography>
-                    <Typography>
-                      {rebocapStatus.accelTotalG != null
-                        ? `${rebocapStatus.accelTotalG.toFixed(2)} / ${(
-                            rebocapStatus.linAccelG ?? 0
-                          ).toFixed(2)} / ${(
-                            rebocapStatus.peakAccelG ?? 0
-                          ).toFixed(2)}`
-                        : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Gyro raw (x, y, z)</Typography>
-                    <Typography>
-                      {rebocapStatus.gyroRaw
-                        ? rebocapStatus.gyroRaw.join(', ')
-                        : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Mag raw (x, y, z)</Typography>
-                    <Typography>
-                      {rebocapStatus.magRaw
-                        ? rebocapStatus.magRaw.join(', ')
-                        : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>LED reported by tracker</Typography>
-                    <Typography>
-                      {rebocapStatus.rgbReported
-                        ? rebocapStatus.rgbReported.join(', ')
-                        : '--'}
-                    </Typography>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <Typography>Frames / last seen</Typography>
-                    <Typography>
-                      {rebocapStatus.frames != null
-                        ? `${rebocapStatus.frames} / ${rebocapStatus.lastSeenMs ?? 0} ms ago`
-                        : '--'}
-                    </Typography>
-                  </div>
                 </div>
               )}
-              <div className="flex flex-col gap-2 pt-2 border-t border-background-50">
-                <Typography variant="section-title">
-                  Rebocap controls
-                </Typography>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <Typography>Power:</Typography>
-                  <button
-                    type="button"
-                    onClick={() => rebocapPower('wake')}
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Wake / activate
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => rebocapPower('restart')}
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Restart
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => rebocapPower('off')}
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Power off
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <Typography>AHRS mode:</Typography>
-                  <select
-                    value={rebocapAhrsMode}
-                    onChange={(e) => setRebocapAhrsMode(e.target.value)}
-                    className="bg-background-60 rounded px-2 py-1"
-                  >
-                    <option value="4">9-axis new (default)</option>
-                    <option value="0">9-axis</option>
-                    <option value="3">6-axis new</option>
-                    <option value="1">6-axis</option>
-                    <option value="2">Gyro only</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      rebocapNode !== null &&
-                      postRebocap(
-                        `/rebocap/ahrs?node=${rebocapNode}&mode=${rebocapAhrsMode}`
-                      )
-                    }
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Set AHRS
-                  </button>
-                  <label className="flex items-center gap-1">
-                    <input
-                      type="checkbox"
-                      checked={rebocapLegacy}
-                      onChange={(e) => setRebocapLegacy(e.target.checked)}
-                    />
-                    <Typography>Legacy AHRS</Typography>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      rebocapNode !== null &&
-                      postRebocap(
-                        `/rebocap/ahrs?node=${rebocapNode}&legacy=${rebocapLegacy ? 1 : 0}`
-                      )
-                    }
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Set legacy
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <Typography>RF power (0–18):</Typography>
-                  <input
-                    type="number"
-                    min={0}
-                    max={18}
-                    value={rebocapRfPower}
-                    onChange={(e) => setRebocapRfPower(e.target.value)}
-                    className="w-16 bg-background-60 rounded px-2 py-1"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      rebocapNode !== null &&
-                      postRebocap(
-                        `/rebocap/rfpower?node=${rebocapNode}&value=${rebocapRfPower}`
-                      )
-                    }
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Apply
-                  </button>
-                  <Typography color="secondary">
-                    (default 10, wire = 28 − value)
-                  </Typography>
-                </div>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <Typography>Anti-magnetic (1–40):</Typography>
-                  <input
-                    type="number"
-                    min={1}
-                    max={40}
-                    value={rebocapAntiMag}
-                    onChange={(e) => setRebocapAntiMag(e.target.value)}
-                    className="w-16 bg-background-60 rounded px-2 py-1"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      rebocapNode !== null &&
-                      postRebocap(
-                        `/rebocap/antimag?node=${rebocapNode}&value=${rebocapAntiMag}`
-                      )
-                    }
-                    className="bg-background-50 hover:bg-background-40 px-3 py-2 rounded-md"
-                  >
-                    Apply
-                  </button>
-                  <Typography color="secondary">
-                    (needs a magnetometer calibration first)
-                  </Typography>
-                </div>
+
+              {/* Power + orientation */}
+              <div className="flex flex-wrap gap-1.5 items-center pt-2 border-t border-background-50">
+                <Typography>Power:</Typography>
+                <button
+                  type="button"
+                  onClick={() => rebocapPower('wake')}
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                >
+                  Wake
+                </button>
+                <button
+                  type="button"
+                  onClick={() => rebocapPower('restart')}
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                >
+                  Restart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => rebocapPower('off')}
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                >
+                  Off
+                </button>
+                <button
+                  type="button"
+                  title="Re-seed the tracker's orientation from its current accelerometer and magnetometer readings (RAM-only; hold the tracker still)"
+                  onClick={() =>
+                    postRebocap(`/rebocap/orientation?node=${rebocapNode}`)
+                  }
+                  className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                >
+                  Reset orientation
+                </button>
               </div>
+
+              {/* Diagnostics */}
+              {rebocapStatus && (
+                <details className="border-t border-background-50 pt-2">
+                  <summary className="cursor-pointer select-none text-sm opacity-80">
+                    Live data &amp; diagnostics
+                  </summary>
+                  <div className="flex flex-col gap-1 pt-2">
+                    <div className="flex justify-between gap-2">
+                      <Typography>Mag x, y, z</Typography>
+                      <Typography>
+                        {rebocapStatus.magUT
+                          ? `${rebocapStatus.magUT
+                              .map((v) => v.toFixed(1))
+                              .join(', ')} µT`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Chip ID</Typography>
+                      <Typography className="break-all">
+                        {rebocapStatus.chipId ?? '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>MCU</Typography>
+                      <Typography>Telink TLSR9218 (B91, RISC-V)</Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>IMU</Typography>
+                      <Typography>ST LSM6DSR-family (WHO_AM_I 0x6B)</Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Magnetometer</Typography>
+                      <Typography>
+                        LIS2MDL/IIS2MDC (0xA1) or MMC3680KJ/3630KJ (0xA2)
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Quat (w, x, y, z)</Typography>
+                      <Typography>
+                        {rebocapStatus.quat
+                          ? rebocapStatus.quat.map((v) => v.toFixed(3)).join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Accel total / linear / peak (g)</Typography>
+                      <Typography>
+                        {rebocapStatus.accelTotalG != null
+                          ? `${rebocapStatus.accelTotalG.toFixed(2)} / ${(
+                              rebocapStatus.linAccelG ?? 0
+                            ).toFixed(2)} / ${(
+                              rebocapStatus.peakAccelG ?? 0
+                            ).toFixed(2)}`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Gyro raw (x, y, z)</Typography>
+                      <Typography>
+                        {rebocapStatus.gyroRaw
+                          ? rebocapStatus.gyroRaw.join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Mag raw (x, y, z)</Typography>
+                      <Typography>
+                        {rebocapStatus.magRaw
+                          ? rebocapStatus.magRaw.join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Mag cal offset / scale (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.magOffset
+                          ? `${rebocapStatus.magOffset
+                              .map((v) => v.toFixed(2))
+                              .join(', ')}${
+                              rebocapStatus.magScale != null
+                                ? ` / ×${rebocapStatus.magScale.toFixed(4)}`
+                                : ''
+                            }`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Acc cal offset (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.accOffset
+                          ? rebocapStatus.accOffset
+                              .map((v) => v.toFixed(3))
+                              .join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Gyro cal offset (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.gyroOffset
+                          ? rebocapStatus.gyroOffset
+                              .map((v) => v.toFixed(3))
+                              .join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>LED reported by tracker</Typography>
+                      <Typography>
+                        {rebocapStatus.rgbReported
+                          ? rebocapStatus.rgbReported.join(', ')
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Frames / last seen</Typography>
+                      <Typography>
+                        {rebocapStatus.frames != null
+                          ? `${rebocapStatus.frames} / ${
+                              rebocapStatus.lastSeenMs ?? 0
+                            } ms ago`
+                          : '--'}
+                      </Typography>
+                    </div>
+                  </div>
+                </details>
+              )}
+
+              {/* Calibration */}
               <div className="flex flex-col gap-2 pt-2 border-t border-background-50">
-                <Typography variant="section-title">
-                  Rebocap calibration
-                </Typography>
+                <Typography variant="section-title">Calibration</Typography>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     disabled={!!rebocapCalib?.active}
                     onClick={() => startRebocapCalib('gyro')}
-                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
+                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-2 py-1 rounded-md text-sm"
                   >
-                    Calibrate gyro (hold still)
+                    Gyro (hold still)
                   </button>
                   <button
                     type="button"
                     disabled={!!rebocapCalib?.active}
                     onClick={() => startRebocapCalib('mag')}
-                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
+                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-2 py-1 rounded-md text-sm"
                   >
-                    Calibrate magnetometer (rotate)
+                    Magnetometer (rotate)
                   </button>
                 </div>
                 {rebocapCalib?.active ? (
@@ -876,40 +846,144 @@ export function TrackerSettingsPage() {
                   rebocapCalibMsg && <Typography>{rebocapCalibMsg}</Typography>
                 )}
               </div>
-              <div className="flex flex-col gap-2 pt-2 border-t border-background-50">
-                <Typography variant="section-title">
-                  Change node ID (advanced)
-                </Typography>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Typography>New node ID (0–14):</Typography>
-                  <input
-                    type="number"
-                    min={0}
-                    max={14}
-                    value={newNodeId}
-                    onChange={(e) => setNewNodeId(e.target.value)}
-                    className="w-16 bg-background-60 rounded px-2 py-1"
-                  />
-                  <button
-                    type="button"
-                    disabled={!!rebocapNodeId?.busy}
-                    onClick={changeRebocapNodeId}
-                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
-                  >
-                    Change ID
-                  </button>
+
+              {/* Advanced: RF / AHRS / anti-mag */}
+              <details className="border-t border-background-50 pt-2">
+                <summary className="cursor-pointer select-none text-sm opacity-80">
+                  RF, AHRS &amp; anti-magnetic
+                </summary>
+                <div className="flex flex-col gap-2 pt-2">
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <Typography>AHRS:</Typography>
+                    <select
+                      value={rebocapAhrsMode}
+                      onChange={(e) => setRebocapAhrsMode(e.target.value)}
+                      className="bg-background-60 rounded px-2 py-1"
+                    >
+                      <option value="4">9-axis new (default)</option>
+                      <option value="0">9-axis</option>
+                      <option value="3">6-axis new</option>
+                      <option value="1">6-axis</option>
+                      <option value="2">Gyro only</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postRebocap(
+                          `/rebocap/ahrs?node=${rebocapNode}&mode=${rebocapAhrsMode}`
+                        )
+                      }
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Set
+                    </button>
+                    <label className="flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={rebocapLegacy}
+                        onChange={(e) => setRebocapLegacy(e.target.checked)}
+                      />
+                      <Typography>Legacy</Typography>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postRebocap(
+                          `/rebocap/ahrs?node=${rebocapNode}&legacy=${
+                            rebocapLegacy ? 1 : 0
+                          }`
+                        )
+                      }
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Set legacy
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <Typography>RF power (0-18):</Typography>
+                    <input
+                      type="number"
+                      min={0}
+                      max={18}
+                      value={rebocapRfPower}
+                      onChange={(e) => setRebocapRfPower(e.target.value)}
+                      className="w-16 bg-background-60 rounded px-2 py-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postRebocap(
+                          `/rebocap/rfpower?node=${rebocapNode}&value=${rebocapRfPower}`
+                        )
+                      }
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Apply
+                    </button>
+                    <Typography color="secondary">(default 10)</Typography>
+                  </div>
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <Typography>Anti-magnetic (1-40):</Typography>
+                    <input
+                      type="number"
+                      min={1}
+                      max={40}
+                      value={rebocapAntiMag}
+                      onChange={(e) => setRebocapAntiMag(e.target.value)}
+                      className="w-16 bg-background-60 rounded px-2 py-1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postRebocap(
+                          `/rebocap/antimag?node=${rebocapNode}&value=${rebocapAntiMag}`
+                        )
+                      }
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Apply
+                    </button>
+                  </div>
                 </div>
-                {rebocapNodeId?.busy ? (
-                  <Typography>
-                    {rebocapNodeId.phase}: {rebocapNodeId.message}
-                  </Typography>
-                ) : rebocapNodeId?.result ? (
-                  <Typography>
-                    {rebocapNodeId.result.ok ? 'OK: ' : 'Failed: '}
-                    {rebocapNodeId.result.message}
-                  </Typography>
-                ) : null}
-              </div>
+              </details>
+
+              {/* Advanced: node ID */}
+              <details className="border-t border-background-50 pt-2">
+                <summary className="cursor-pointer select-none text-sm opacity-80">
+                  Change node ID (advanced)
+                </summary>
+                <div className="flex flex-col gap-2 pt-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Typography>New node ID (0-14):</Typography>
+                    <input
+                      type="number"
+                      min={0}
+                      max={14}
+                      value={newNodeId}
+                      onChange={(e) => setNewNodeId(e.target.value)}
+                      className="w-16 bg-background-60 rounded px-2 py-1"
+                    />
+                    <button
+                      type="button"
+                      disabled={!!rebocapNodeId?.busy}
+                      onClick={changeRebocapNodeId}
+                      className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-2 py-1 rounded-md text-sm"
+                    >
+                      Change ID
+                    </button>
+                  </div>
+                  {rebocapNodeId?.busy ? (
+                    <Typography>
+                      {rebocapNodeId.phase}: {rebocapNodeId.message}
+                    </Typography>
+                  ) : rebocapNodeId?.result ? (
+                    <Typography>
+                      {rebocapNodeId.result.ok ? 'OK: ' : 'Failed: '}
+                      {rebocapNodeId.result.message}
+                    </Typography>
+                  ) : null}
+                </div>
+              </details>
             </div>
           )}
 

@@ -78,6 +78,127 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		var lastAccelLog: Long = 0
 		var lastSeen: Long = 0
 		var lastActivate: Long = 0
+		// Tracker-reported calibration, parsed from periodic 0x0a/0x1a/0x2a/0x3a frames.
+		@Volatile
+		var accOffset: FloatArray? = null
+		@Volatile
+		var gyroOffset: FloatArray? = null
+		@Volatile
+		var magOffset: FloatArray? = null
+		@Volatile
+		var accMat: CalMatrix? = null
+		@Volatile
+		var gyroMat: CalMatrix? = null
+		@Volatile
+		var magMat: CalMatrix? = null
+		@Volatile
+		var magScale: Float? = null
+		@Volatile
+		var calibLegacyAhrs: Boolean? = null
+		@Volatile
+		var calibMagStrict: Int? = null
+		@Volatile
+		var calibRfPower: Int? = null
+	}
+
+	/** Row-major 3x3 calibration matrices (pos = v>=0 rows, neg = v<0 rows). */
+	private class CalMatrix(val pos: FloatArray, val neg: FloatArray)
+
+	private fun u16(b: ByteArray, o: Int): Int =
+		(b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+
+	private fun f32(b: ByteArray, o: Int): Float = Float.fromBits(
+		(b[o].toInt() and 0xFF) or
+			((b[o + 1].toInt() and 0xFF) shl 8) or
+			((b[o + 2].toInt() and 0xFF) shl 16) or
+			((b[o + 3].toInt() and 0xFF) shl 24),
+	)
+
+	private fun parseCalMatrix(frame: ByteArray): CalMatrix {
+		// body[0x03..0x1a] = 12 u16 LE -> frame[5..28]
+		val w = IntArray(12) { u16(frame, 5 + 2 * it) }
+		fun diag(i: Int) = w[i] / 150000f + 0.85f
+		fun off(i: Int) = w[i] / 150000f - 0.2f
+		val pos = floatArrayOf(
+			diag(0), off(1), off(2),
+			off(3), diag(4), off(5),
+			off(6), off(7), diag(8),
+		)
+		val neg = pos.copyOf()
+		neg[0] = diag(9)
+		neg[4] = diag(10)
+		neg[8] = diag(11)
+		return CalMatrix(pos, neg)
+	}
+
+	private fun parseOffsets0A(frame: ByteArray): FloatArray {
+		// body[0x03..0x14] = 9 u16 mantissas, body[0x15..0x1d] = 9 i8 exponents.
+		val out = FloatArray(9)
+		for (i in 0..8) {
+			val w = u16(frame, 5 + 2 * i)
+			val s = frame[23 + i].toInt()
+			val mag = (if (s < 0) -s else s) * 60000 - 60000 + w
+			out[i] = (if (s < 0) -mag else mag) / 15000f
+		}
+		return out
+	}
+
+	/** Native calibration: v = raw - offset; out_i = (v_i > 0 ? pos : neg).row_i . v. */
+	private fun applyCal(vec: FloatArray, offset: FloatArray, m: CalMatrix): FloatArray {
+		val v = floatArrayOf(vec[0] - offset[0], vec[1] - offset[1], vec[2] - offset[2])
+		val out = FloatArray(3)
+		for (i in 0 until 3) {
+			val mat = if (v[i] > 0f) m.pos else m.neg
+			out[i] = mat[i * 3] * v[0] + mat[i * 3 + 1] * v[1] + mat[i * 3 + 2] * v[2]
+		}
+		return out
+	}
+
+	/** Process periodic class-2 calibration frames (0x0a offsets, 0x1a/0x2a/0x3a matrices). */
+	private fun processCalibFrame(frame: ByteArray, node: Int) {
+		val st = nodes.computeIfAbsent(node) { NodeState(it) }
+		val sub = (frame[2].toInt() and 0xFF) ushr 4
+		val flags = frame[33].toInt() and 0xFF
+		st.calibLegacyAhrs = (flags and 0x80) != 0
+		val v = flags and 0x7F
+		st.calibMagStrict = if (v <= 40) 41 - v else 39
+		when (sub) {
+			0 -> {
+				val o = parseOffsets0A(frame)
+				st.accOffset = o.copyOfRange(0, 3)
+				st.gyroOffset = o.copyOfRange(3, 6)
+				st.magOffset = o.copyOfRange(6, 9)
+			}
+			1 -> st.accMat = parseCalMatrix(frame)
+			2 -> {
+				st.gyroMat = parseCalMatrix(frame)
+				val p = f32(frame, 29)
+				val e = p.toInt()
+				st.calibRfPower = 28 - e.coerceIn(10, 27)
+			}
+			3 -> {
+				st.magMat = parseCalMatrix(frame)
+				val s = f32(frame, 29)
+				if (s.isFinite() && s > 1e-4f && s < 10000f) st.magScale = s
+			}
+		}
+	}
+
+	/** Calibrated magnetometer field in gauss (native units) using tracker-reported calibration. */
+	private fun calibratedMag(st: NodeState, raw: IntArray): FloatArray? {
+		val off = st.magOffset ?: return null
+		val mat = st.magMat ?: return null
+		val c = applyCal(floatArrayOf(raw[0].toFloat(), raw[1].toFloat(), raw[2].toFloat()), off, mat)
+		return floatArrayOf(c[0] * 0.0015f, c[1] * 0.0015f, c[2] * 0.0015f)
+	}
+
+	/** Mag calibration for anti-mag writes: SlimeVR-side calibration, else the tracker's own reported values. */
+	private fun magCalFor(node: Int): Pair<FloatArray, Float>? {
+		calibrator.magCal(node)?.let { return it }
+		val st = nodes[node] ?: return null
+		val off = st.magOffset ?: return null
+		val scale = st.magScale ?: return null
+		return Pair(off, scale)
 	}
 
 	private val nodes = ConcurrentHashMap<Int, NodeState>()
@@ -460,6 +581,15 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						)
 					}
 					val avgMag = if (magByNode.isEmpty()) 0.0 else magByNode.values.average()
+					fun appendFloats(key: String, arr: FloatArray) {
+						sb.append("\"$key\":[")
+						for (i in arr.indices) {
+							if (i > 0) sb.append(",")
+							sb.append(fmt("%.5f", arr[i].toDouble()))
+						}
+						sb.append("],")
+					}
+					fun diag3(m: FloatArray) = floatArrayOf(m[0], m[4], m[8])
 					var first = true
 					for ((n, st) in nodes.entries.sortedBy { it.key }) {
 						val tr = st.tracker ?: continue
@@ -487,6 +617,17 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 								sb.append("\"magAverageUT\":").append(fmt("%.2f", avgMag)).append(",")
 							}
 						}
+						// Tracker-reported calibration (0x0a / 0x1a / 0x2a / 0x3a).
+						st.accOffset?.let { appendFloats("accOffset", it) }
+						st.gyroOffset?.let { appendFloats("gyroOffset", it) }
+						st.magOffset?.let { appendFloats("magOffset", it) }
+						st.magScale?.let { sb.append("\"magScale\":").append(fmt("%.5f", it.toDouble())).append(",") }
+						st.accMat?.let { appendFloats("accTransPos", it.pos); appendFloats("accTransNegDiag", diag3(it.neg)) }
+						st.gyroMat?.let { appendFloats("gyroTransPos", it.pos); appendFloats("gyroTransNegDiag", diag3(it.neg)) }
+						st.magMat?.let { appendFloats("magTransPos", it.pos); appendFloats("magTransNegDiag", diag3(it.neg)) }
+						st.calibLegacyAhrs?.let { sb.append("\"calibLegacyAhrs\":").append(it).append(",") }
+						st.calibMagStrict?.let { sb.append("\"calibMagStrict\":").append(it).append(",") }
+						st.calibRfPower?.let { sb.append("\"calibRfPower\":").append(it).append(",") }
 						st.batteryPct?.let { sb.append("\"batteryPct\":").append(fmt("%.1f", it)).append(",") }
 						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
 						st.fw?.let { sb.append("\"firmware\":").append(it).append(",") }
@@ -649,16 +790,16 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1 and value 1..40\"}"
 						} else {
 							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 && nodes[it]?.tracker != null }.sorted() else listOf(nodeParam)
-							val missing = targets.filter { calibrator.magCal(it) == null }
+							val missing = targets.filter { magCalFor(it) == null }
 							if (targets.isEmpty()) {
 								status = 400
 								body = "{\"ok\":false,\"error\":\"no active trackers\"}"
 							} else if (missing.isNotEmpty()) {
 								status = 409
-								body = "{\"ok\":false,\"error\":\"no magnetometer calibration known for node(s) ${missing.joinToString(", ")}; run magnetometer calibration first\"}"
+								body = "{\"ok\":false,\"error\":\"no magnetometer calibration known for node(s) ${missing.joinToString(", ")}; wait for the tracker's calibration frames or run magnetometer calibration first\"}"
 							} else {
 								for (node in targets) {
-									val cal = calibrator.magCal(node) ?: continue
+									val cal = magCalFor(node) ?: continue
 									// Same frame as the app: MAG_OFFSET with current offsets/scale and mag_reject = 41 - value.
 									outbound.add(
 										RebocapMessages.syncData(
@@ -775,6 +916,68 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					if (status != 204) ex.responseBody.use { it.write(bytes) }
 				} catch (e: Exception) {
 					LogManager.warning("[Rebocap] Power API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			// Orientation reset (MsgSyncOrientation, pkg 7 cmd 0, body[11]=0x24).
+			// Re-seeds the tracker's full orientation from its current accel + mag vectors.
+			// acc_norm = 1.0; mag_norm = 1/|calibrated mag| (gauss), fallback 2.0; never 0/negative.
+			// Verified live: node 0/1/2/3/4/7 reset in one frame; RAM-only, not persisted.
+			server.createContext("/rebocap/orientation") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val nodeParam = q["node"]?.toIntOrNull() ?: -1
+						if (nodeParam != -1 && nodeParam !in 0..14) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1\"}"
+						} else {
+							val targets = if (nodeParam == -1) {
+								nodes.entries.filter { it.key in 0..14 && it.value.tracker != null }.map { it.key }.sorted()
+							} else {
+								listOf(nodeParam).filter { nodes[it]?.tracker != null }
+							}
+							if (targets.isEmpty()) {
+								status = 400
+								body = "{\"ok\":false,\"error\":\"no active trackers\"}"
+							} else {
+								val vals = ArrayList<String>()
+								for (node in targets) {
+									val st = nodes[node]
+									val mag = st?.rawMag?.let { calibratedMag(st, it) }?.let {
+										kotlin.math.sqrt((it[0] * it[0] + it[1] * it[1] + it[2] * it[2]).toDouble())
+									} ?: st?.magUT?.let {
+										kotlin.math.sqrt((it[0] * it[0] + it[1] * it[1] + it[2] * it[2]).toDouble()) / 100.0
+									} ?: 0.0
+									var magNorm = if (mag > 1e-6) 1.0 / mag else 2.0
+									if (!magNorm.isFinite() || magNorm <= 0.0) magNorm = 2.0
+									magNorm = magNorm.coerceIn(0.1, 20.0)
+									outbound.add(
+										RebocapMessages.syncOrientation(node, nextMsg(), 1.0f, magNorm.toFloat()),
+									)
+									vals.add("\"$node\":${fmt("%.4f", magNorm)}")
+									LogManager.info("[Rebocap] Orientation reset for node $node (acc_norm=1.0, mag_norm=${fmt("%.4f", magNorm)})")
+								}
+								tapSuppressUntil = maxOf(tapSuppressUntil, System.currentTimeMillis() + 1500L)
+								body = "{\"ok\":true,\"accNorm\":1.0,\"magNorm\":{${vals.joinToString(",")}}}"
+							}
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Orientation API error: ${e.message}")
 				} finally {
 					ex.close()
 				}
@@ -1073,6 +1276,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			return
 		}
 
+		// Tracker-reported calibration frames: 0x0a offsets, 0x1a/0x2a/0x3a matrices.
+		if (nibble == 0xA) {
+			processCalibFrame(frame, node)
+			return
+		}
+
 		// Types with low nibble 8 (0x18 live IMU; 0x08/0x28/0x38 variants).
 		if (nibble != 8) return
 
@@ -1107,13 +1316,16 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		val tracker = st.tracker ?: createTracker(st) ?: return
 		st.lastSeen = now
 
-		// Magnetometer raw counts -> microtesla (and mGauss for SlimeVR's vector).
-		// Native scaling is raw * 0.0015 gauss = raw * 0.15 uT per count.
-		val ux = mx * MAG_UT_SCALE
-		val uy = my * MAG_UT_SCALE
-		val uz = mz * MAG_UT_SCALE
+		// Magnetometer raw counts -> calibrated gauss (native: trans*(raw-offset)*0.0015)
+		// -> microtesla (x100) and mGauss for SlimeVR's vector. If the tracker's own
+		// calibration frames have not arrived yet, fall back to raw * 0.15 uT.
+		val rawMag3 = intArrayOf(mx, my, mz)
+		st.rawMag = rawMag3
+		val calMag = calibratedMag(st, rawMag3)
+		val ux = calMag?.get(0)?.times(100f) ?: (mx * MAG_UT_SCALE)
+		val uy = calMag?.get(1)?.times(100f) ?: (my * MAG_UT_SCALE)
+		val uz = calMag?.get(2)?.times(100f) ?: (mz * MAG_UT_SCALE)
 		st.magUT = floatArrayOf(ux, uy, uz)
-		st.rawMag = intArrayOf(mx, my, mz)
 		tracker.setMagVector(Vector3(ux * 10f, uy * 10f, uz * 10f)) // 1 uT = 0.1 mGauss
 		calibrator.onMag(node, mx.toDouble(), my.toDouble(), mz.toDouble())
 

@@ -192,6 +192,17 @@ export function RebocapCalibrationPanel() {
         >
           Power off
         </button>
+        <button
+          type="button"
+          title="Reset each tracker's orientation from its current accelerometer + magnetometer readings (hold all trackers still)"
+          onClick={() => {
+            setMsg('Resetting orientation of all trackers...');
+            post('/rebocap/orientation?node=-1');
+          }}
+          className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+        >
+          Reset orientation (all)
+        </button>
       </div>
       <div className="flex flex-wrap gap-2 items-center">
         <Typography variant="section-title">RF power (all trackers):</Typography>
