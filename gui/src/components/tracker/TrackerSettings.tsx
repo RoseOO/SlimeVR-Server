@@ -313,10 +313,15 @@ export function TrackerSettingsPage() {
     statusFlags?: number;
     freqOffset?: number;
     statusCounter?: number;
+    uptimeSec?: number;
     statusGyro?: number[];
+    flashError?: boolean;
+    hardwareCheck?: number;
+    registerCheck?: boolean;
     hwByte?: number;
     tailMarker?: number;
     rssiDbm?: number;
+    receiverRssiDbm?: number;
     chipId?: string;
   } | null>(null);
 
@@ -692,7 +697,7 @@ export function TrackerSettingsPage() {
                     </Typography>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <Typography>RSSI</Typography>
+                    <Typography>RSSI (tracker)</Typography>
                     <Typography>
                       {rebocapStatus.rssiDbm != null
                         ? `${rebocapStatus.rssiDbm} dBm`
@@ -945,7 +950,39 @@ export function TrackerSettingsPage() {
                       </Typography>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <Typography>Frequency offset (tracker)</Typography>
+                      <Typography>RSSI receiver (dongle)</Typography>
+                      <Typography>
+                        {rebocapStatus.receiverRssiDbm != null
+                          ? `${rebocapStatus.receiverRssiDbm} dBm`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Uptime (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.uptimeSec != null
+                          ? `${rebocapStatus.uptimeSec} s`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Health (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.flashError != null ||
+                        rebocapStatus.hardwareCheck != null ||
+                        rebocapStatus.registerCheck != null
+                          ? `flash: ${
+                              rebocapStatus.flashError ? 'ERROR' : 'ok'
+                            } · hardware: ${
+                              rebocapStatus.hardwareCheck ?? '--'
+                            } · register: ${
+                              rebocapStatus.registerCheck ? 'ok' : 'fail'
+                            }`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Frequency offset (11-bit signed)</Typography>
                       <Typography>
                         {rebocapStatus.freqOffset != null
                           ? rebocapStatus.freqOffset.toFixed(1)
@@ -953,15 +990,19 @@ export function TrackerSettingsPage() {
                       </Typography>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <Typography>Status flags / counter / gyro</Typography>
+                      <Typography>Status flags / uptime / gyro</Typography>
                       <Typography>
                         {rebocapStatus.statusFlags != null
                           ? `0x${rebocapStatus.statusFlags
                               .toString(16)
                               .padStart(2, '0')}`
                           : '--'}
-                        {rebocapStatus.statusCounter != null
-                          ? ` / ${rebocapStatus.statusCounter}`
+                        {(rebocapStatus.uptimeSec ?? rebocapStatus.statusCounter) !=
+                        null
+                          ? ` / ${
+                              rebocapStatus.uptimeSec ??
+                              rebocapStatus.statusCounter
+                            } s`
                           : ''}
                         {rebocapStatus.statusGyro
                           ? ` / ${rebocapStatus.statusGyro.join(', ')}`

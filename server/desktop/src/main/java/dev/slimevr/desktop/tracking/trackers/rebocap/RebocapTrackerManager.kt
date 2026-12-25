@@ -120,9 +120,24 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		@Volatile
 		var statusCounter: Long? = null
 		@Volatile
+		var uptimeSec: Long? = null
+		@Volatile
 		var freqOffset: Float? = null
 		@Volatile
 		var calib4AValid: Boolean = false
+		var imuAcceptedSince4A: Int = 0
+		// Receiver-observed RSSI (forwarded IMU body[3], native State+0x30).
+		var receiverRssiEwma: Float = -80f
+		@Volatile
+		var receiverRssi: Int? = null
+		// Shared status health fields: FlashError = flags&1, HardwareCheck = i8(body[30]),
+		// RegisterCheck = body[31]==0x75.
+		@Volatile
+		var flashError: Boolean? = null
+		@Volatile
+		var hardwareCheck: Int? = null
+		@Volatile
+		var registerCheck: Boolean? = null
 	}
 
 	/** Dongle receiver hardware/stats from class-D frames (0x0D/0x1D/0x2D/0x3D/0xED/0xFD). */
@@ -148,6 +163,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 
 	private fun u16(b: ByteArray, o: Int): Int =
 		(b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+
+	/** Sign-extend the low 11 bits (native `shl 5; sar 5` on the 16-bit status sample). */
+	private fun signExtend11(raw: Int): Int {
+		val v = raw and 0x7FF
+		return if ((v and 0x400) != 0) v - 0x800 else v
+	}
 
 	private fun f32(b: ByteArray, o: Int): Float = Float.fromBits(
 		(b[o].toInt() and 0xFF) or
@@ -240,6 +261,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					st.gyroOffset = out.copyOfRange(3, 6)
 					st.magOffset = out.copyOfRange(6, 9)
 					st.calib4AValid = true
+					st.imuAcceptedSince4A = 0
 				}
 			}
 			1 -> st.accMat = parseCalMatrix(frame)
@@ -909,10 +931,15 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						st.statusFlags?.let { sb.append("\"statusFlags\":").append(it).append(",") }
 						st.freqOffset?.let { sb.append("\"freqOffset\":").append(fmt("%.2f", it.toDouble())).append(",") }
 						st.statusCounter?.let { sb.append("\"statusCounter\":").append(it).append(",") }
+						st.uptimeSec?.let { sb.append("\"uptimeSec\":").append(it).append(",") }
 						st.statusGyro?.let { g -> sb.append("\"statusGyro\":[${g[0]},${g[1]},${g[2]}],") }
+						st.flashError?.let { sb.append("\"flashError\":").append(it).append(",") }
+						st.hardwareCheck?.let { sb.append("\"hardwareCheck\":").append(it).append(",") }
+						st.registerCheck?.let { sb.append("\"registerCheck\":").append(it).append(",") }
 						st.hwByte?.let { sb.append("\"hwByte\":").append(it).append(",") }
 						st.tailMarker?.let { sb.append("\"tailMarker\":").append(it).append(",") }
 						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
+						st.receiverRssi?.let { sb.append("\"receiverRssiDbm\":").append(it).append(",") }
 						st.fw?.let { sb.append("\"firmware\":").append(it).append(",") }
 						st.chipPad?.let { pad ->
 							val hex = chipHex(pad)
@@ -1639,13 +1666,21 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	private fun processReceiverFrame(frame: ByteArray, now: Long) {
 		// Class-D (low nibble D): body[2]=host cfg, body[3..6]=receiver record word,
 		// body[7..10]=RF vector, body[11..12]=bank selector (0x53/0xA6/0xF9),
-		// body[13..14]=validity mask, body[15..29]=per-node slot bytes (FF sentinel),
-		// body[30..31]=receiver firmware u16 LE. body offsets are frame+2.
+		// body[13..14]=sentinel/overflow mask, body[15..29]=per-node sync-difference
+		// slot bytes (FF sentinel), body[30..31]=receiver firmware u16 LE.
+		// Native validates the duplicated selector and rejects mismatches.
+		val sel0 = frame[13].toInt() and 0xFF
+		val sel1 = frame[14].toInt() and 0xFF
+		if (sel0 != sel1) return
+		val bank = when (sel0) {
+			0x53 -> 0
+			0xA6 -> 1
+			0xF9 -> 2
+			else -> return
+		}
 		receiver.hostCfg = frame[4].toInt() and 0xFF
 		receiver.recordWord = (5..8).joinToString("") { "%02x".format(frame[it].toInt() and 0xFF) }
 		receiver.rfVector = (9..12).joinToString("") { "%02x".format(frame[it].toInt() and 0xFF) }
-		val bankByte = frame[13].toInt() and 0xFF
-		val bank = (((bankByte / 83) - 1) % 3 + 3) % 3
 		val validity = (frame[15].toInt() and 0xFF) or ((frame[16].toInt() and 0xFF) shl 8)
 		synchronized(receiver) {
 			receiver.bankValidity[bank] = validity
@@ -1706,32 +1741,37 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 				// which is also the XOR whitening pad for this node's 0x18 frames.
 				st.chipPad = pad
 				rememberTrackerChip(node, pad)
-				// body[0x1b..0x1d] (frame[29..31]) = tracker-reported LED RGB (also a delivery probe).
-				st.reportedRgb = intArrayOf(frame[29].toInt() and 0xFF, frame[30].toInt() and 0xFF, frame[31].toInt() and 0xFF)
 				// body[4..6] (frame[6..8]) = raw gyro X,Y,Z as signed int8 (for gyro bias calibration).
 				val gx = frame[6].toInt()
 				val gy = frame[7].toInt()
 				val gz = frame[8].toInt()
 				st.gyroRaw = intArrayOf(gx, gy, gz)
 				calibrator.onGyro(node, gx, gy, gz)
-				// body[7] = status flags (bit0, merge-mode bits1..3, bit4 battery-normalise, ...).
-				val flags = frame[9].toInt() and 0xFF
-				st.statusFlags = flags
-				st.mergeMode = (flags ushr 1) and 0x07
-				// body[9..10] (frame[11..12]) = battery voltage sample (u16 LE, mV).
-				val mv = u16(frame, 11)
-				var voltage = mv / 1000f
-				if ((flags and 0x10) != 0) voltage = RebocapBattery.normalizeVoltage(voltage)
-				st.batteryRawMv = mv
-				st.batteryVoltageV = voltage
-				val pct = RebocapBattery.voltageToPercent(voltage)
-				st.batteryPct = pct
-				st.tracker?.batteryLevel = pct
-				st.hwByte = frame[32].toInt() and 0xFF
-				st.tailMarker = frame[33].toInt() and 0xFF
 			}
-			// body[8] (frame[10]) is the signed RSSI indicator; native computes
-			// EWMA(0.7/0.3) of (value - 110) in dBm.
+			// Shared status fields on BOTH 0x09/0x19 and 0xE9/0xF9 (body offsets +2):
+			// body[7]=flags (bit0 FlashError, bits1..3 merge, bit4 battery normalise),
+			// body[8]=tracker-side RSSI, body[9..10]=battery voltage mV,
+			// body[27..29]=reported RGB, body[30]=HardwareCheck i8, body[31]=0x75 RegisterCheck.
+			val flags = frame[9].toInt() and 0xFF
+			st.statusFlags = flags
+			st.mergeMode = (flags ushr 1) and 0x07
+			st.flashError = (flags and 0x01) != 0
+			val mv = u16(frame, 11)
+			var voltage = mv / 1000f
+			if ((flags and 0x10) != 0) voltage = RebocapBattery.normalizeVoltage(voltage)
+			st.batteryRawMv = mv
+			st.batteryVoltageV = voltage
+			val pct = RebocapBattery.voltageToPercent(voltage)
+			st.batteryPct = pct
+			st.tracker?.batteryLevel = pct
+			val hwSigned = frame[32].toInt() // signed byte i8(body[30])
+			st.hwByte = hwSigned and 0xFF
+			st.hardwareCheck = hwSigned
+			val tail = frame[33].toInt() and 0xFF
+			st.tailMarker = tail
+			st.registerCheck = tail == 0x75
+			st.reportedRgb = intArrayOf(frame[29].toInt() and 0xFF, frame[30].toInt() and 0xFF, frame[31].toInt() and 0xFF)
+			// Tracker-side RSSI (receiver of host RF): body[8]; EWMA 0.7/0.3 of (value-110).
 			val rssiRaw = frame[10].toInt()
 			st.rssiEwma = 0.7f * st.rssiEwma + 0.3f * (rssiRaw - 110f)
 			val rssiDbm = Math.round(st.rssiEwma)
@@ -1740,7 +1780,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 				st.tracker?.signalStrength = rssiDbm
 			}
 			if (high == 0xE0) {
-				// Status frame: body[0x17..0x18] (frame[25..26]) = tracker firmware version.
+				// Extended status frame: body[0x17..0x18] (frame[25..26]) = tracker firmware version.
 				val ver = (frame[25].toInt() and 0xFF) or ((frame[26].toInt() and 0xFF) shl 8)
 				if (ver in 1..250 && st.fw != ver) {
 					st.fw = ver
@@ -1748,12 +1788,21 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					LogManager.info("[Rebocap] Node $node firmware version $ver")
 				}
 				// body[0x0b..0x10] (frame[13..18]) = i16 gyro triple; body[0x11..0x14]
-				// (frame[19..22]) = u32 counter; body[0x15..0x16] (frame[23..24]) = signed
-				// frequency-offset sample (NOT battery percent). Native smooths it 0.95/0.05.
+				// (frame[19..22]) = u32 uptime (seconds, inferred); body[0x15..0x16]
+				// (frame[23..24]) = frequency-offset sample (signed 11-bit, NOT battery %).
 				st.statusGyro = intArrayOf(i16(frame, 13), i16(frame, 15), i16(frame, 17))
-				st.statusCounter = (frame[19].toLong() and 0xFF) or ((frame[20].toLong() and 0xFF) shl 8) or
+				val uptime = (frame[19].toLong() and 0xFF) or ((frame[20].toLong() and 0xFF) shl 8) or
 					((frame[21].toLong() and 0xFF) shl 16) or ((frame[22].toLong() and 0xFF) shl 24)
-				val rawFreq = i16(frame, 23)
+				val prevUptime = st.uptimeSec
+				if (prevUptime != null && uptime < prevUptime && prevUptime - uptime > 5L) {
+					// Backward uptime jump (reboot/wrap) invalidates cached 0x4A offsets.
+					st.calib4AValid = false
+					st.imuAcceptedSince4A = 0
+				}
+				st.uptimeSec = uptime
+				st.statusCounter = uptime
+				// Native sign-extends the low 11 bits: raw 0x07FC -> -4, then EWMA 0.95/0.05.
+				val rawFreq = signExtend11(i16(frame, 23))
 				val prevFreq = st.freqOffset
 				st.freqOffset = if (prevFreq == null) rawFreq.toFloat() else 0.95f * prevFreq + 0.05f * rawFreq
 			}
@@ -1770,6 +1819,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		if (nibble != 8) return
 
 		val st = nodes.computeIfAbsent(node) { NodeState(it) }
+		// Receiver-observed RSSI (receiver received tracker RF): dongle stamps the
+		// forwarded IMU body[3] (frame[5]); native EWMA 0.7/0.3 of (i8(value)-110).
+		val recRssiRaw = frame[5].toInt()
+		st.receiverRssiEwma = 0.7f * st.receiverRssiEwma + 0.3f * (recRssiRaw - 110f)
+		val recRssi = Math.round(st.receiverRssiEwma)
+		if (st.receiverRssi != recRssi) st.receiverRssi = recRssi
 		val pad = st.chipPad ?: return // like native: wait for the node's chip id first
 
 		// Un-whiten body[0x06..0x1d] using the chip-id pad and the u16 key at body[0x1e..0x1f].
@@ -1796,6 +1851,14 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		// Native validation: |q| / 30000 must be within [0.99, 1.01], else drop the frame.
 		val norm = kotlin.math.sqrt((w * w + x * x + y * y + z * z).toDouble()) / 30000.0
 		if (norm < 0.99 || norm > 1.01) return
+		// Native expires the cached 0x4A alternate offsets after 1000 accepted IMU frames.
+		if (st.calib4AValid) {
+			st.imuAcceptedSince4A++
+			if (st.imuAcceptedSince4A >= 1000) {
+				st.calib4AValid = false
+				st.imuAcceptedSince4A = 0
+			}
+		}
 
 		val tracker = st.tracker ?: createTracker(st) ?: return
 		st.lastSeen = now
