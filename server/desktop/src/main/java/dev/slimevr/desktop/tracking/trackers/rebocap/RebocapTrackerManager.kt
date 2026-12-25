@@ -36,8 +36,11 @@ import java.util.function.Consumer
  *   Status frame 0xE9 (dongle fw v10) / 0xF9 (v9): body[0x15..0x16] = signed 13-bit
  *   battery value (x0.05 = percent), body[0x17..0x18] = tracker fw version (u16 LE).
  *
- * Host -> dongle: 0x27 wake_up every 15 s (trackers sleep after ~3 min without
- * it) and 0x20 activate_node for trackers that were streaming and went silent.
+ * Host -> dongle: 0x27 to the dongle itself (target 0xC8, 180 s host-presence
+ * lease) every 15 s. 0x20 activate_node is a unicast tracker handshake whose
+ * 22-byte payload is a device-bound registration credential that is not
+ * available here; neither 0x20 nor 0x27 can revive a tracker halted by 0x07
+ * shutdown/restart (physical power-on is required).
  */
 class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer<Tracker>) : Thread(name) {
 	private class NodeState(var node: Int) {
@@ -77,7 +80,6 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		var peakAccelAt: Long = 0
 		var lastAccelLog: Long = 0
 		var lastSeen: Long = 0
-		var lastActivate: Long = 0
 		// Tracker-reported calibration, parsed from periodic 0x0a/0x1a/0x2a/0x3a frames.
 		@Volatile
 		var accOffset: FloatArray? = null
@@ -394,13 +396,10 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					if (now - lastWake >= WAKE_INTERVAL_MS) {
 						lastWake = sendWake(dongle)
 					}
-					for (st in nodes.values) {
-						if (st.lastSeen > 0 && now - st.lastSeen > SILENT_MS && now - st.lastActivate > ACTIVATE_INTERVAL_MS) {
-							// Tracker went quiet (sleep); try to wake just that node.
-							dongle.write(hostFrame(0x20, st.node, nextMsg(), ByteArray(0), workBit = true))
-							st.lastActivate = now
-						}
-					}
+					// Do not blind-send 0x20 to silent nodes: it requires a 22-byte
+					// device-bound activation credential we cannot produce, and halted
+					// trackers (after 0x07 shutdown/restart) need a physical power-on.
+					// The 0x27 dongle heartbeat above maintains the host-presence lease.
 					if (now - lastRgbCheck >= 1500) {
 						lastRgbCheck = now
 						reloadRgbConfig()
@@ -470,7 +469,8 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	}
 
 	private fun sendWake(dongle: RebocapDongle): Long {
-		// payload: 00 00 b4 00 + zeros (same as the Rebocap app wake_up frame)
+		// 0x27 to the dongle itself (target 0xC8, work bit clear). body[12..15] is a
+		// u32 LE host-presence delay of 180 s (payload bytes 00 00 b4 00 at body[10..13]).
 		val payload = byteArrayOf(0, 0, 0xB4.toByte(), 0)
 		dongle.write(hostFrame(0x27, 0xC8, nextMsg(), payload, workBit = false))
 		return System.currentTimeMillis()
@@ -868,7 +868,10 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			//              generally need a physical button press to come back on.
 			//   restart  = MsgSyncShutDown restart variant (0x07, body[11]=0x23)
 			//   activate = 0x20 activate_node (zero payload) for the target node(s)
-			//   wake     = broadcast 0x27 host heartbeat + 0x20 activate_node for each node
+			//   wake     = immediate 0x27 host-presence heartbeat to the dongle (target 0xC8)
+			//              and optional per-node telemetry confirmation via GET /rebocap/status
+			//   activate = unavailable: 0x20 needs a device-bound 22-byte credential; zero
+			//              payloads do not authenticate. Use wake or a physical power-on.
 			server.createContext("/rebocap/power") { ex ->
 				try {
 					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
@@ -888,6 +891,11 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						} else if (action !in listOf("off", "restart", "wake", "activate")) {
 							status = 400
 							body = "{\"ok\":false,\"error\":\"action must be off, restart, wake or activate\"}"
+						} else if (action == "activate") {
+							// 0x20 activation is a device-bound credential handshake. No supported
+							// credential producer exists on the host side; zero bytes are not accepted.
+							status = 409
+							body = "{\"ok\":false,\"error\":\"activate (0x20) is unavailable: its 22-byte payload is a device-bound credential; use wake (0x27 heartbeat) or a physical power-on\"}"
 						} else {
 							// Mute tap detection around power/restart commands so reboot acceleration
 							// transients don't fire SlimeVR tap gestures (e.g. unintended yaw reset).
@@ -895,18 +903,22 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 							for (st in nodes.values) st.tracker?.tapAccelGain = 0f
 							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 }.sorted() else listOf(nodeParam)
 							if (action == "wake") {
-								// broadcast heartbeat (same 0x27 frame as the app's wake_up)
+								// Dongle-local host-presence heartbeat: same 0x27 frame as the app
+								// (target 0xC8, body[12..15]=180 s). It does not cross RF and cannot
+								// revive a halted tracker; check for fresh 0x18 frames afterwards.
 								outbound.add(RebocapMessages.shutdown(0xC8, nextMsg(), restart = false, shutdownSec = 180, pkgType = 7, cmd = 2))
-							}
-							for (node in targets) {
-								when (action) {
-									"off" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = false, shutdownSec = 0))
-									"restart" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = true, shutdownSec = 0))
-									"activate", "wake" -> outbound.add(RebocapMessages.activateNode(node, nextMsg(), ByteArray(20)))
+								LogManager.info("[Rebocap] Wake heartbeat queued for nodes $targets")
+								body = "{\"ok\":true,\"action\":\"wake\",\"heartbeat\":\"queued\",\"nodes\":${targets.joinToString(",", "[", "]")},\"note\":\"0x27 dongle heartbeat queued; trackers halted by power off/restart need a physical power-on\"}"
+							} else {
+								for (node in targets) {
+									when (action) {
+										"off" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = false, shutdownSec = 0))
+										"restart" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = true, shutdownSec = 0))
+									}
 								}
+								LogManager.info("[Rebocap] Power action '$action' for nodes $targets")
+								body = "{\"ok\":true,\"action\":\"$action\",\"nodes\":${targets.joinToString(",", "[", "]")}}"
 							}
-							LogManager.info("[Rebocap] Power action '$action' for nodes $targets")
-							body = "{\"ok\":true,\"action\":\"$action\",\"nodes\":${targets.joinToString(",", "[", "]")}}"
 						}
 					} else {
 						status = 405
@@ -1428,8 +1440,6 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 
 	companion object {
 		private const val WAKE_INTERVAL_MS = 15_000L
-		private const val SILENT_MS = 2_500L
-		private const val ACTIVATE_INTERVAL_MS = 1_500L
 
 		// Raw magnetometer counts -> microtesla: native scale is raw * 0.0015 gauss,
 		// and 1 gauss = 100 uT, so 0.15 uT per count.

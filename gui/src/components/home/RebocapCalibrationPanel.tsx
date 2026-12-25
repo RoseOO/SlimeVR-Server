@@ -138,7 +138,7 @@ export function RebocapCalibrationPanel() {
         ? 'Sending power off to all trackers...'
         : action === 'restart'
         ? 'Restarting all trackers...'
-        : 'Waking / activating all trackers...'
+        : 'Sending 0x27 wake heartbeat...'
     );
     post(`/rebocap/power?node=-1&action=${action}`);
   };
@@ -173,10 +173,11 @@ export function RebocapCalibrationPanel() {
         <Typography variant="section-title">Power (all trackers):</Typography>
         <button
           type="button"
+          title="Send the 0x27 dongle host-presence heartbeat. Trackers halted by Power off or Restart need a physical power-on."
           onClick={() => powerAll('wake')}
           className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
         >
-          Wake / activate
+          Wake heartbeat
         </button>
         <button
           type="button"

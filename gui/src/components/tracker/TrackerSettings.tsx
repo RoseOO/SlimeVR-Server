@@ -699,10 +699,11 @@ export function TrackerSettingsPage() {
                 <Typography>Power:</Typography>
                 <button
                   type="button"
+                  title="Send the 0x27 dongle host-presence heartbeat. Trackers halted by Power off or Restart need a physical power-on."
                   onClick={() => rebocapPower('wake')}
                   className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
                 >
-                  Wake
+                  Wake heartbeat
                 </button>
                 <button
                   type="button"

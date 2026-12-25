@@ -249,14 +249,19 @@ object RebocapMessages {
 	}
 
 	/**
-	 * 0x20 activate_node: wakes/activates a tracker.  body[10..29] = 20-byte payload
-	 * (the app sends a per-node 20-byte RF config/challenge payload captured from its
-	 * startup; zeros also works for ordinary sleep).
+	 * 0x20 activate_node: unicast tracker handshake, 22-byte opaque payload at body[10..31].
+	 * Exact framing is proven (body[0]=0x20, msg-ID work bit set, 22 payload bytes), but the
+	 * payload is a device-bound credential derived from the tracker identity/AES registration;
+	 * no credential producer is available, so zero bytes are NOT a valid activation (they
+	 * still go through the auth compare and fail). 0x20 cannot revive a tracker halted by
+	 * 0x07 shutdown/restart either (it needs a physical power-on).
 	 */
-	fun activateNode(target: Int, msgId: Int, payload20: ByteArray = ByteArray(20)): ByteArray {
-		val b = baseBody(1, 0, target, msgId)
-		System.arraycopy(payload20, 0, b, 10, minOf(20, payload20.size))
-		return wrap(b)
+	fun activateNode(target: Int, msgId: Int, payload22: ByteArray): ByteArray {
+		require(target in 0..14) { "target must be 0..14" }
+		require(payload22.size == 22) { "activation payload must be 22 bytes" }
+		val body = baseBody(0, 2, target, msgId) // 0x20
+		payload22.copyInto(body, destinationOffset = 10)
+		return wrap(body)
 	}
 
 	/** MsgSyncAHRSMode (cmd 10): payload byte body[22] = use_legacy selector. */
