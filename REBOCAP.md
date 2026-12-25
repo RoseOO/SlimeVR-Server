@@ -71,6 +71,6 @@ command) and are not supported until re-verified.
 
 ## Notes
 
-- Rebocap does not expose a latency/timestamp field, so SlimeVR's ping indicator is left unset for these trackers.
+- Rebocap does not expose a true RTT/latency field. SlimeVR's Home-screen ping (`Tracker.ping`, shown as `X ms`) is populated with a **rolling average of the interval between accepted IMU frames** (last 60 frames, gaps >250 ms reset it). It is a frame-interval estimate and is also exposed as `frameIntervalMs` in `/rebocap/status` and shown in tracker diagnostics; it is not a round-trip latency.
 - Firmware decoding details and all captured protocol frames are documented in the reverse-engineering repo: <https://github.com/RoseOO/Rebocap-RE>
 - Building is unchanged from upstream SlimeVR Server (`gradlew :server:desktop:shadowJar`); the GUI is built from `gui/` with pnpm.

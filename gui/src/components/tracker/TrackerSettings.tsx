@@ -314,6 +314,7 @@ export function TrackerSettingsPage() {
     freqOffset?: number;
     statusCounter?: number;
     uptimeSec?: number;
+    frameIntervalMs?: number;
     statusGyro?: number[];
     flashError?: boolean;
     hardwareCheck?: number;
@@ -978,6 +979,14 @@ export function TrackerSettingsPage() {
                             } · register: ${
                               rebocapStatus.registerCheck ? 'ok' : 'fail'
                             }`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Frame interval (rolling avg, shown as Home ping)</Typography>
+                      <Typography>
+                        {rebocapStatus.frameIntervalMs != null
+                          ? `${rebocapStatus.frameIntervalMs.toFixed(1)} ms`
                           : '--'}
                       </Typography>
                     </div>

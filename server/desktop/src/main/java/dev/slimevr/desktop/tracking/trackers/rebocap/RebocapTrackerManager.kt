@@ -138,6 +138,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		var hardwareCheck: Int? = null
 		@Volatile
 		var registerCheck: Boolean? = null
+		// Rolling average of accepted IMU frame arrival intervals (ms); shown as
+		// SlimeVR ping (there is no RTT field on Rebocap) and in diagnostics.
+		var lastImuAt: Long = 0
+		val frameIntervals = ArrayDeque<Float>()
+		@Volatile
+		var frameIntervalMs: Float? = null
 	}
 
 	/** Dongle receiver hardware/stats from class-D frames (0x0D/0x1D/0x2D/0x3D/0xED/0xFD). */
@@ -933,6 +939,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						st.statusCounter?.let { sb.append("\"statusCounter\":").append(it).append(",") }
 						st.uptimeSec?.let { sb.append("\"uptimeSec\":").append(it).append(",") }
 						st.statusGyro?.let { g -> sb.append("\"statusGyro\":[${g[0]},${g[1]},${g[2]}],") }
+						st.frameIntervalMs?.let { sb.append("\"frameIntervalMs\":").append(fmt("%.2f", it.toDouble())).append(",") }
 						st.flashError?.let { sb.append("\"flashError\":").append(it).append(",") }
 						st.hardwareCheck?.let { sb.append("\"hardwareCheck\":").append(it).append(",") }
 						st.registerCheck?.let { sb.append("\"registerCheck\":").append(it).append(",") }
@@ -1862,6 +1869,28 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 
 		val tracker = st.tracker ?: createTracker(st) ?: return
 		st.lastSeen = now
+
+		// SlimeVR's Home screen "ping" (ms): Rebocap has no RTT/ping field, so use a
+		// rolling average of the interval between accepted IMU frames (last 60 frames).
+		val prevImuAt = st.lastImuAt
+		if (prevImuAt > 0) {
+			val dt = (now - prevImuAt).toFloat()
+			if (dt > 250f) {
+				// Pause/sleep/reconnect: don't carry a stale average or huge gap into it.
+				st.frameIntervals.clear()
+				st.frameIntervalMs = null
+				tracker.ping = null
+			} else if (dt >= 1f) {
+				st.frameIntervals.addLast(dt)
+				while (st.frameIntervals.size > 60) st.frameIntervals.removeFirst()
+				var sum = 0f
+				for (v in st.frameIntervals) sum += v
+				val avg = sum / st.frameIntervals.size
+				st.frameIntervalMs = avg
+				tracker.ping = Math.round(avg)
+			}
+		}
+		st.lastImuAt = now
 
 		// Magnetometer raw counts -> calibrated gauss (native: trans*(raw-offset)*0.0015)
 		// -> microtesla (x100) and mGauss for SlimeVR's vector. If the tracker's own
