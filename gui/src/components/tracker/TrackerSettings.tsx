@@ -52,6 +52,54 @@ const rotationsLabels: [Quaternion, string][] = [
   [rotationToQuatMap.FRONT_RIGHT, 'tracker-rotation-front_right'],
 ];
 
+const isFiniteNumberArray = (
+  values: number[] | undefined,
+  length: number
+): values is number[] =>
+  Array.isArray(values) &&
+  values.length === length &&
+  values.every((v) => typeof v === 'number' && Number.isFinite(v));
+
+// Compact display of a tracker-reported 3x3 calibration matrix.
+// `pos` is row-major (9 values); `negDiag` holds the diagonal of the
+// negative matrix, whose off-diagonal entries equal the positive matrix.
+function RebocapCalMatrix({
+  label,
+  pos,
+  negDiag,
+}: {
+  label: string;
+  pos?: number[];
+  negDiag?: number[];
+}) {
+  const fmt = (v: number) => v.toFixed(4).padStart(9);
+  const posGrid = isFiniteNumberArray(pos, 9) ? pos : null;
+  const negDiagValues = isFiniteNumberArray(negDiag, 3) ? negDiag : null;
+  const grid = [0, 1, 2]
+    .map((row) =>
+      [0, 1, 2]
+        .map((col) => (posGrid ? fmt(posGrid[row * 3 + col]) : '       --'))
+        .join(' ')
+    )
+    .join('\n');
+  const negDiagText = negDiagValues
+    ? negDiagValues.map((v) => v.toFixed(4)).join(', ')
+    : '--';
+
+  return (
+    <div className="flex flex-col gap-0.5">
+      <div className="text-xs font-semibold">{label}</div>
+      <pre className="font-mono text-xs leading-tight whitespace-pre overflow-x-auto">
+        {grid}
+      </pre>
+      <div className="font-mono text-xs whitespace-pre-wrap break-words">
+        <span className="opacity-70">neg diag: </span>
+        {negDiagText}
+      </div>
+    </div>
+  );
+}
+
 export function TrackerSettingsPage() {
   const { l10n } = useLocalization();
 
@@ -244,6 +292,9 @@ export function TrackerSettingsPage() {
     accTransPos?: number[];
     gyroTransPos?: number[];
     magTransPos?: number[];
+    accTransNegDiag?: number[];
+    gyroTransNegDiag?: number[];
+    magTransNegDiag?: number[];
     magRaw?: number[];
     gyroRaw?: number[];
     rgbReported?: number[];
@@ -698,8 +749,10 @@ export function TrackerSettingsPage() {
                     </div>
                     <div className="flex justify-between gap-2">
                       <Typography>Chip ID</Typography>
-                      <Typography className="break-all">
-                        {rebocapStatus.chipId ?? '--'}
+                      <Typography>
+                        <span className="break-all">
+                          {rebocapStatus.chipId ?? '--'}
+                        </span>
                       </Typography>
                     </div>
                     <div className="flex justify-between gap-2">
@@ -785,6 +838,33 @@ export function TrackerSettingsPage() {
                               .join(', ')
                           : '--'}
                       </Typography>
+                    </div>
+                    <div className="flex flex-col gap-1 rounded-md bg-background-50/40 p-2 mt-1">
+                      <div className="text-xs font-semibold">
+                        Calibration matrices (tracker)
+                      </div>
+                      <div className="text-[11px] opacity-70 leading-snug">
+                        Positive 3×3 matrix (row-major) and negative-matrix
+                        diagonal. Negative off-diagonals equal the positive
+                        matrix.
+                      </div>
+                      <div className="flex flex-col gap-1.5 pt-0.5">
+                        <RebocapCalMatrix
+                          label="Acc"
+                          pos={rebocapStatus.accTransPos}
+                          negDiag={rebocapStatus.accTransNegDiag}
+                        />
+                        <RebocapCalMatrix
+                          label="Gyro"
+                          pos={rebocapStatus.gyroTransPos}
+                          negDiag={rebocapStatus.gyroTransNegDiag}
+                        />
+                        <RebocapCalMatrix
+                          label="Mag"
+                          pos={rebocapStatus.magTransPos}
+                          negDiag={rebocapStatus.magTransNegDiag}
+                        />
+                      </div>
                     </div>
                     <div className="flex justify-between gap-2">
                       <Typography>LED reported by tracker</Typography>
