@@ -335,6 +335,8 @@ export function TrackerSettingsPage() {
     } | null;
   } | null>(null);
   const [newNodeId, setNewNodeId] = useState('');
+  const [pendingNodeId, setPendingNodeId] = useState<number | null>(null);
+  const [confirmPowerOff, setConfirmPowerOff] = useState(false);
 
   useEffect(() => {
     if (rebocapNode === null) return undefined;
@@ -366,13 +368,15 @@ export function TrackerSettingsPage() {
       setRebocapCalibMsg('That is already this tracker node ID');
       return;
     }
-    if (
-      !window.confirm(
-        `Change this Rebocap tracker from node ${rebocapNode} to node ${n}?\n\nThis is written permanently to the tracker and dongle. Make sure node ${n} is unused.`
-      )
-    ) {
-      return;
-    }
+    // Non-blocking inline confirmation: window.confirm blocks the Electron renderer
+    // long enough to drop the GUI WebSocket and trigger a false "crashed" warning.
+    setPendingNodeId(n);
+  };
+
+  const confirmRebocapNodeId = () => {
+    if (rebocapNode === null || pendingNodeId === null) return;
+    const n = pendingNodeId;
+    setPendingNodeId(null);
     fetch(`http://127.0.0.1:21111/rebocap/nodeid?node=${rebocapNode}&new=${n}`, {
       method: 'POST',
     })
@@ -430,17 +434,20 @@ export function TrackerSettingsPage() {
       .catch(() => setRebocapCalibMsg('Server not reachable'));
   };
 
+  const sendRebocapPower = (action: 'wake' | 'restart' | 'off') => {
+    if (rebocapNode === null) return;
+    postRebocap(`/rebocap/power?node=${rebocapNode}&action=${action}`);
+  };
+
   const rebocapPower = (action: 'wake' | 'restart' | 'off') => {
     if (rebocapNode === null) return;
-    if (
-      action === 'off' &&
-      !window.confirm(
-        'Power off this tracker? A powered-off tracker usually needs a physical button press to turn back on.'
-      )
-    ) {
+    if (action === 'off') {
+      // Non-blocking inline confirmation (see node-ID note above).
+      setConfirmPowerOff(true);
       return;
     }
-    postRebocap(`/rebocap/power?node=${rebocapNode}&action=${action}`);
+    setConfirmPowerOff(false);
+    sendRebocapPower(action);
   };
 
   const startRebocapCalib = (type: 'gyro' | 'mag') => {
@@ -734,6 +741,31 @@ export function TrackerSettingsPage() {
                 >
                   Reset orientation
                 </button>
+                {confirmPowerOff && (
+                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                    <Typography color="secondary">
+                      Power off this tracker? It needs a physical button press to
+                      turn back on.
+                    </Typography>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmPowerOff(false);
+                        sendRebocapPower('off');
+                      }}
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Confirm power off
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmPowerOff(false)}
+                      className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Diagnostics */}
@@ -1106,6 +1138,32 @@ export function TrackerSettingsPage() {
                       Change ID
                     </button>
                   </div>
+                  {pendingNodeId !== null && (
+                    <div className="flex flex-col gap-1 rounded-md bg-background-50/60 p-2">
+                      <Typography>
+                        Change this tracker from node {rebocapNode} to node{' '}
+                        {pendingNodeId}? This is written permanently to the
+                        tracker and dongle. Make sure node {pendingNodeId} is
+                        unused.
+                      </Typography>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={confirmRebocapNodeId}
+                          className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                        >
+                          Confirm change
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingNodeId(null)}
+                          className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {rebocapNodeId?.busy ? (
                     <Typography>
                       {rebocapNodeId.phase}: {rebocapNodeId.message}

@@ -74,6 +74,7 @@ export function RebocapCalibrationPanel() {
   const [receiver, setReceiver] = useState<RebocapReceiver | null>(null);
   const [msg, setMsg] = useState('');
   const [rfPower, setRfPower] = useState('10');
+  const [confirmOffAll, setConfirmOffAll] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -132,15 +133,8 @@ export function RebocapCalibrationPanel() {
       .catch(() => setMsg('Server not reachable'));
   };
 
-  const powerAll = (action: 'wake' | 'restart' | 'off') => {
-    if (
-      action === 'off' &&
-      !window.confirm(
-        'Power off ALL Rebocap trackers? Powered-off trackers usually need a physical button press to turn back on.'
-      )
-    ) {
-      return;
-    }
+  const sendPowerAll = (action: 'wake' | 'restart' | 'off') => {
+    setConfirmOffAll(false);
     setMsg(
       action === 'off'
         ? 'Sending power off to all trackers...'
@@ -149,6 +143,16 @@ export function RebocapCalibrationPanel() {
         : 'Sending 0x27 wake heartbeat...'
     );
     post(`/rebocap/power?node=-1&action=${action}`);
+  };
+
+  const powerAll = (action: 'wake' | 'restart' | 'off') => {
+    if (action === 'off') {
+      // Non-blocking inline confirmation instead of window.confirm (which stalls
+      // the Electron renderer and drops the GUI WebSocket).
+      setConfirmOffAll(true);
+      return;
+    }
+    sendPowerAll(action);
   };
 
   const active = status?.active ?? null;
@@ -212,6 +216,28 @@ export function RebocapCalibrationPanel() {
         >
           Reset orientation (all)
         </button>
+        {confirmOffAll && (
+          <div className="flex flex-wrap items-center gap-2 basis-full">
+            <Typography color="secondary">
+              Power off ALL trackers? They need a physical button press to turn
+              back on.
+            </Typography>
+            <button
+              type="button"
+              onClick={() => sendPowerAll('off')}
+              className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+            >
+              Confirm power off all
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmOffAll(false)}
+              className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
       <div className="flex flex-wrap gap-2 items-center">
         <Typography variant="section-title">RF power (all trackers):</Typography>
