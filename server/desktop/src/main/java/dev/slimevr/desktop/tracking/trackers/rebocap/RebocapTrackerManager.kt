@@ -1105,9 +1105,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		// converted to g (native scale 0.00024414435 g/LSB).  Remove gravity in the body
 		// frame so SlimeVR's tap detection (TapDetectionManager) sees linear acceleration.
 		val accelScale = 0.00024414435f
-		val axB = i16(b, 18) * accelScale // raw accel Y
-		val ayB = i16(b, 16) * accelScale // raw accel X
-		val azB = -i16(b, 20) * accelScale // -raw accel Z
+		// Rebocap's calibrated accel/gyro body frame is (rawY, rawX, -rawZ).  The output
+		// quaternion applies bodyFix = 180 deg about Y, so express acceleration in the new
+		// body frame too: (x, y, z) -> (-x, y, -z) = (-rawY, rawX, rawZ).
+		val axB = -i16(b, 18) * accelScale // new body X
+		val ayB = i16(b, 16) * accelScale // new body Y
+		val azB = i16(b, 20) * accelScale // new body Z
 		val upBody = rot.inv().sandwich(Vector3(0f, 1f, 0f))
 		val linX = axB - upBody.x
 		val linY = ayB - upBody.y
