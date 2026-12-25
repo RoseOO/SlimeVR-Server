@@ -183,6 +183,44 @@ object RebocapMessages {
 		return wrap(b)
 	}
 
+	/**
+	 * RF communication channel vectors (from Rebocap app drive.Msg encoding):
+	 *  - default channel: [0, 40, 80, 0]   (receiver readback shows 00 28 50 00)
+	 *  - channel 1:       [27, 30, 76, 27] (receiver readback 1b 1e 4c 1b)
+	 */
+	val CHANNEL_DEFAULT = intArrayOf(0, 40, 80, 0)
+	val CHANNEL_1 = intArrayOf(27, 30, 76, 27)
+
+	/**
+	 * MsgSyncFreqNodeId channel-change frame (cmd 1, pkg_type 3 -> body[0]=0x13),
+	 * byte-for-byte the app's ReadUtil.update_freq / update_host_freq encoding:
+	 * body[2]=0xC8, body[3]=target (0xFF = RF broadcast to all trackers, 0xC8 = dongle-local),
+	 * body[4..5]=plain msg id (no work bit), body[10..13]=freq vector,
+	 * body[14]=0x0F (ch_node_id default 15), body[15]=(0x13+sum(body[2..14]))&0xFF,
+	 * body[16]=0x60 (freq_offset 96 when target_rssi is None), body[17..31]=0.
+	 * The app sends the RF broadcast (trackers still on the old channel) before the
+	 * host-local update so both sides switch together.
+	 */
+	fun channelChange(target: Int, msgId: Int, freq: IntArray): ByteArray {
+		require(freq.size == 4) { "freq must be 4 bytes" }
+		require(freq.all { it in 0..127 }) { "freq bytes must be 0..127" }
+		require(freq[0] == freq[3]) { "freq[0] must equal freq[3]" }
+		val b = ByteArray(32)
+		b[0] = 0x13
+		b[2] = HOST_NODE.toByte()
+		b[3] = target.toByte()
+		val mid = msgId and 0x7FFF
+		b[4] = (mid and 0xFF).toByte()
+		b[5] = ((mid ushr 8) and 0x7F).toByte()
+		for (i in 0 until 4) b[10 + i] = freq[i].toByte()
+		b[14] = 0x0F
+		var sum = 0x13
+		for (i in 2..14) sum += (b[i].toInt() and 0xFF)
+		b[15] = (sum and 0xFF).toByte()
+		b[16] = 0x60
+		return wrap(b)
+	}
+
 	/** MsgSyncOrientation (pkg_type 7, cmd 0): acc_norm at body[24..27], mag_norm at body[28..31]. */
 	fun syncOrientation(target: Int, msgId: Int, accNorm: Float, magNorm: Float): ByteArray {
 		val b = baseBody(7, 0, target, msgId)

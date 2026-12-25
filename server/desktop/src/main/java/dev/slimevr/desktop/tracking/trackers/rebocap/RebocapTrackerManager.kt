@@ -968,6 +968,65 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					ex.close()
 				}
 			}
+			// RF communication channel (default / channel 1), using the app's 0x13
+			// MsgSyncFreqNodeId frames: broadcast to trackers first, then dongle-local update.
+			server.createContext("/rebocap/channel") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					ex.responseHeaders.add("Access-Control-Allow-Headers", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					val channels = arrayOf(
+						Triple(0, "Default channel", RebocapMessages.CHANNEL_DEFAULT),
+						Triple(1, "Channel 1", RebocapMessages.CHANNEL_1),
+					)
+					val currentVec = receiver.rfVector
+					val currentIdx = if (currentVec.length == 8) {
+						channels.indexOfFirst { ch -> ch.third.joinToString("") { "%02x".format(it) } == currentVec }
+					} else -1
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("GET", true)) {
+						val sb = StringBuilder("{")
+						sb.append("\"channel\":").append(currentIdx)
+						sb.append(",\"name\":\"").append(if (currentIdx >= 0) channels[currentIdx].second else "Unknown").append("\"")
+						sb.append(",\"rfVector\":\"").append(currentVec).append("\"")
+						sb.append(",\"channels\":[")
+						sb.append(channels.joinToString(",") { ch ->
+							"{\"index\":${ch.first},\"name\":\"${ch.second}\",\"rfVector\":\"${ch.third.joinToString("") { "%02x".format(it) }}\"}"
+						})
+						sb.append("]}")
+						body = sb.toString()
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val idx = q["value"]?.toIntOrNull() ?: q["channel"]?.let { v ->
+							when (v.lowercase()) { "default", "0" -> 0; "1", "channel1", "channel 1" -> 1; else -> null }
+						}
+						if (idx == null || idx !in channels.indices) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"value must be 0 (default) or 1 (channel 1)\"}"
+						} else {
+							val freq = channels[idx].third
+							// Trackers first, while the dongle is still on the old channel; then dongle local.
+							outbound.add(RebocapMessages.channelChange(0xFF, nextMsg(), freq))
+							outbound.add(RebocapMessages.channelChange(0xC8, nextMsg(), freq))
+							LogManager.info("[Rebocap] RF channel change requested: ${channels[idx].second} (${freq.joinToString(",")})")
+							body = "{\"ok\":true,\"channel\":$idx,\"name\":\"${channels[idx].second}\",\"rfVector\":\"${freq.joinToString("") { "%02x".format(it) }}\"}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Channel API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
 			server.createContext("/rebocap/calibration") { ex ->
 				try {
 					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")

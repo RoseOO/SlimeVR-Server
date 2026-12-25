@@ -45,6 +45,13 @@ type RebocapNodeIdStatus = {
   result?: { ok: boolean; message: string } | null;
 };
 
+type RebocapChannelInfo = {
+  channel: number;
+  name: string;
+  rfVector: string;
+  channels: { index: number; name: string; rfVector: string }[];
+};
+
 const NODE_LABELS: Record<number, string> = {
   0: 'Waist',
   1: 'Left Upper Leg',
@@ -82,6 +89,9 @@ export function RebocapCalibrationPanel() {
   const [receiver, setReceiver] = useState<RebocapReceiver | null>(null);
   const [nodeIdStatus, setNodeIdStatus] =
     useState<RebocapNodeIdStatus | null>(null);
+  const [channelInfo, setChannelInfo] = useState<RebocapChannelInfo | null>(
+    null
+  );
   const [msg, setMsg] = useState('');
   const [rfPower, setRfPower] = useState('10');
   const [confirmOffAll, setConfirmOffAll] = useState(false);
@@ -111,6 +121,12 @@ export function RebocapCalibrationPanel() {
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!cancelled && data) setNodeIdStatus(data);
+        })
+        .catch(() => undefined);
+      fetch('http://127.0.0.1:21111/rebocap/channel')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setChannelInfo(data);
         })
         .catch(() => undefined);
     };
@@ -344,6 +360,32 @@ export function RebocapCalibrationPanel() {
             {receiver.banks
               ? ` · banks: ${Object.keys(receiver.banks).join(', ')}`
               : ''}
+          </Typography>
+        </div>
+      )}
+      {channelInfo && channelInfo.channels?.length > 0 && (
+        <div className="flex flex-wrap gap-2 items-center">
+          <Typography variant="section-title">
+            Communication channel:
+          </Typography>
+          {channelInfo.channels.map((ch) => (
+            <button
+              key={ch.index}
+              type="button"
+              disabled={ch.index === channelInfo.channel}
+              title="Switches the dongle and all connected trackers together (trackers first, then the dongle). If trackers are off/asleep only the dongle changes - switch back or use Default channel."
+              onClick={() => {
+                setMsg(`Switching to ${ch.name} (${ch.rfVector})...`);
+                post(`/rebocap/channel?value=${ch.index}`);
+              }}
+              className="bg-background-50 hover:bg-background-40 disabled:opacity-60 px-4 py-2 rounded-md"
+            >
+              {ch.name}
+              {ch.index === channelInfo.channel ? ' (current)' : ''}
+            </button>
+          ))}
+          <Typography color="secondary">
+            current: {channelInfo.name} ({channelInfo.rfVector || '--'})
           </Typography>
         </div>
       )}
