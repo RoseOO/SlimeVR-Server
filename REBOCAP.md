@@ -36,6 +36,8 @@ This fork of [SlimeVR-Server](https://github.com/SlimeVR/SlimeVR-Server) adds na
 | `POST /rebocap/ahrs?node=N&mode=0..4` / `&legacy=0|1` | AHRS merge mode / legacy selector |
 | `POST /rebocap/antimag?node=N&value=1..40` | anti-magnetic strength (after a SlimeVR-side mag calibration) |
 | `GET /rebocap/nodeid` / `POST /rebocap/nodeid?node=OLD&new=NEW` | experimental node-ID change status/start (sends signed `0x23` frames directly to the tracker; no dongle host-node change) |
+| `POST /rebocap/power?node=N\|−1&action=off\|restart\|wake\|activate` | tracker power controls (`off` = full shutdown, needs physical button to turn on; `wake` = heartbeat + `0x20` activate) |
+| `POST /rebocap/rfpower?node=N\|−1&value=0..18` | RF transmit power (wire = 28 − value; default 10) |
 | `POST /rebocap/dump?seconds=15` | dump raw dongle frames to `%TEMP%\rebocap_dump.txt` |
 
 ## Notes

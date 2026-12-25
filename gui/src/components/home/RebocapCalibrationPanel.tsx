@@ -27,6 +27,7 @@ type CalibStatus = {
 export function RebocapCalibrationPanel() {
   const [status, setStatus] = useState<CalibStatus | null>(null);
   const [msg, setMsg] = useState('');
+  const [rfPower, setRfPower] = useState('10');
 
   useEffect(() => {
     let cancelled = false;
@@ -64,6 +65,34 @@ export function RebocapCalibrationPanel() {
       .catch(() => setMsg('Server not reachable'));
   };
 
+  const post = (path: string) => {
+    fetch(`http://127.0.0.1:21111${path}`, { method: 'POST' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.ok) setMsg(d.error ?? 'Request failed');
+      })
+      .catch(() => setMsg('Server not reachable'));
+  };
+
+  const powerAll = (action: 'wake' | 'restart' | 'off') => {
+    if (
+      action === 'off' &&
+      !window.confirm(
+        'Power off ALL Rebocap trackers? Powered-off trackers usually need a physical button press to turn back on.'
+      )
+    ) {
+      return;
+    }
+    setMsg(
+      action === 'off'
+        ? 'Sending power off to all trackers...'
+        : action === 'restart'
+        ? 'Restarting all trackers...'
+        : 'Waking / activating all trackers...'
+    );
+    post(`/rebocap/power?node=-1&action=${action}`);
+  };
+
   const active = status?.active ?? null;
   const lastAll = status?.last?.['-1'];
 
@@ -89,6 +118,54 @@ export function RebocapCalibrationPanel() {
         >
           Calibrate magnetometer (rotate)
         </button>
+      </div>
+      <div className="flex flex-wrap gap-2 items-center">
+        <Typography variant="section-title">Power (all trackers):</Typography>
+        <button
+          type="button"
+          onClick={() => powerAll('wake')}
+          className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+        >
+          Wake / activate
+        </button>
+        <button
+          type="button"
+          onClick={() => powerAll('restart')}
+          className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+        >
+          Restart
+        </button>
+        <button
+          type="button"
+          onClick={() => powerAll('off')}
+          className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+        >
+          Power off
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-2 items-center">
+        <Typography variant="section-title">RF power (all trackers):</Typography>
+        <input
+          type="number"
+          min={0}
+          max={18}
+          value={rfPower}
+          onChange={(e) => setRfPower(e.target.value)}
+          className="w-16 bg-background-60 rounded px-2 py-1"
+        />
+        <button
+          type="button"
+          onClick={() => {
+            setMsg(`Setting RF power to ${rfPower} on all trackers...`);
+            post(`/rebocap/rfpower?node=-1&value=${rfPower}`);
+          }}
+          className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+        >
+          Apply RF power
+        </button>
+        <Typography color="secondary">
+          (0–18, default 10; wire = 28 − value)
+        </Typography>
       </div>
       {active ? (
         <Typography>

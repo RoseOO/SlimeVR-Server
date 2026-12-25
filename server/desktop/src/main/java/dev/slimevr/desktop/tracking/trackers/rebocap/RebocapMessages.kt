@@ -223,6 +223,44 @@ object RebocapMessages {
 		return wrap(b)
 	}
 
+	/**
+	 * MsgSyncShutDown / restart (pkg_type 7, cmd 0 -> body[0] = 0x07).
+	 * body[11] = 0x23 for restart, 0 for shutdown; body[12] = shutdown delay seconds.
+	 * Captured from ReadUtil.send_shutdown (restart=false, sec=0) and
+	 * ReadUtil.send_restart (restart=true, sec=0).
+	 */
+	fun shutdown(target: Int, msgId: Int, restart: Boolean = false, shutdownSec: Int = 0, pkgType: Int = 7, cmd: Int = 0): ByteArray {
+		val b = baseBody(pkgType, cmd, target, msgId)
+		// baseBody sets the 0x8000 bit; the app's shutdown/restart frames use plain msg ids
+		val mid = msgId and 0x7FFF
+		b[4] = (mid and 0xFF).toByte()
+		b[5] = ((mid ushr 8) and 0xFF).toByte()
+		b[11] = if (restart) 0x23 else 0
+		b[12] = (shutdownSec and 0xFF).toByte()
+		return wrap(b)
+	}
+
+	/**
+	 * MsgSyncRFPower (pkg_type 1, cmd 9 -> body[0] = 0x91): wire power value at body[23].
+	 * The app's ReadUtil.send_update_rf_power(rf_show_power) sends wire = 28 - rf_show_power.
+	 */
+	fun rfPower(target: Int, msgId: Int, wireValue: Int): ByteArray {
+		val b = baseBody(1, 9, target, msgId)
+		b[23] = (wireValue and 0xFF).toByte()
+		return wrap(b)
+	}
+
+	/**
+	 * 0x20 activate_node: wakes/activates a tracker.  body[10..29] = 20-byte payload
+	 * (the app sends a per-node 20-byte RF config/challenge payload captured from its
+	 * startup; zeros also works for ordinary sleep).
+	 */
+	fun activateNode(target: Int, msgId: Int, payload20: ByteArray = ByteArray(20)): ByteArray {
+		val b = baseBody(1, 0, target, msgId)
+		System.arraycopy(payload20, 0, b, 10, minOf(20, payload20.size))
+		return wrap(b)
+	}
+
 	/** MsgSyncAHRSMode (cmd 10): payload byte body[22] = use_legacy selector. */
 	fun syncAhrsMode(target: Int, msgId: Int, value: Int): ByteArray {
 		val b = baseBody(1, 10, target, msgId)

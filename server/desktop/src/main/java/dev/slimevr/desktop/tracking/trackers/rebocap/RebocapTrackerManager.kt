@@ -59,9 +59,21 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		@Volatile
 		var magUT: FloatArray? = null
 		@Volatile
+		var rawMag: IntArray? = null
+		@Volatile
+		var gyroRaw: IntArray? = null
+		@Volatile
+		var reportedRgb: IntArray? = null
+		@Volatile
+		var outQuat: Quart? = null
+		@Volatile
+		var accelTotalG: Float = 0f
+		@Volatile
 		var linAccelG: Float = 0f
 		@Volatile
 		var peakAccelG: Float = 0f
+		@Volatile
+		var frameCount: Long = 0
 		var peakAccelAt: Long = 0
 		var lastAccelLog: Long = 0
 		var lastSeen: Long = 0
@@ -75,6 +87,14 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	// Frames requested by HTTP endpoints (AHRS mode, anti-magnetic strength, ...),
 	// written by the dongle reader thread to avoid concurrent USB writes.
 	private val outbound = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+	// The dongle has a single pending host-frame mailbox and drops/overwrites frames sent
+	// back-to-back, so host frames are paced ~25 ms apart (also used for multi-node commands).
+	private var lastOutboundAt = 0L
+	// Suppress SlimeVR tap detection for a few seconds after a power/restart command: trackers
+	// produce a large acceleration transient while rebooting, which otherwise looks like taps
+	// (e.g. two on the chest tracker -> unintended yaw reset).
+	@Volatile
+	private var tapSuppressUntil = 0L
 
 	// ---- Node-ID change state (0x23 authenticated write, see analysis/decomp_nodeid_auth_report.md) ----
 	private class NodeIdJob(val oldId: Int, val newId: Int, val chipId: ByteArray, val startMs: Long) {
@@ -282,19 +302,17 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						}
 					}
 					// Calibration state machine (starts/ends tasks and emits host frames).
-					for (fr in calibrator.tick(now)) {
-						try {
-							dongle.write(fr)
-						} catch (e: IOException) {
-							LogManager.warning("[Rebocap] Failed to write calibration frame: ${e.message}")
-						}
-					}
-					while (true) {
-						val fr = outbound.poll() ?: break
-						try {
-							dongle.write(fr)
-						} catch (e: IOException) {
-							LogManager.warning("[Rebocap] Failed to write command frame: ${e.message}")
+					for (fr in calibrator.tick(now)) outbound.add(fr)
+					// Pace outbound host frames: at most one every 25 ms.
+					if (now - lastOutboundAt >= 25L) {
+						val fr = outbound.poll()
+						if (fr != null) {
+							try {
+								dongle.write(fr)
+								lastOutboundAt = now
+							} catch (e: IOException) {
+								LogManager.warning("[Rebocap] Failed to write command frame: ${e.message}")
+							}
 						}
 					}
 					try {
@@ -446,8 +464,27 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						st.chipPad?.let { pad ->
 							sb.append("\"chipId\":\"").append(pad.joinToString("") { "%02x".format(it.toInt() and 0xFF) }).append("\",")
 						}
+						st.outQuat?.let { q ->
+							sb.append("\"quat\":[")
+								.append(fmt("%.4f", q.w)).append(",")
+								.append(fmt("%.4f", q.x)).append(",")
+								.append(fmt("%.4f", q.y)).append(",")
+								.append(fmt("%.4f", q.z)).append("],")
+						}
+						st.gyroRaw?.let { g ->
+							sb.append("\"gyroRaw\":[${g[0]},${g[1]},${g[2]}],")
+						}
+						st.rawMag?.let { r ->
+							sb.append("\"magRaw\":[${r[0]},${r[1]},${r[2]}],")
+						}
+						st.reportedRgb?.let { c ->
+							sb.append("\"rgbReported\":[${c[0]},${c[1]},${c[2]}],")
+						}
+						sb.append("\"accelTotalG\":").append(fmt("%.3f", st.accelTotalG)).append(",")
 						sb.append("\"linAccelG\":").append(fmt("%.3f", st.linAccelG)).append(",")
 						sb.append("\"peakAccelG\":").append(fmt("%.3f", st.peakAccelG)).append(",")
+						sb.append("\"frames\":").append(st.frameCount).append(",")
+						sb.append("\"lastSeenMs\":").append(if (st.lastSeen > 0) System.currentTimeMillis() - st.lastSeen else -1L).append(",")
 						sb.append("\"connected\":").append(tr.status == TrackerStatus.OK)
 						sb.append("}")
 					}
@@ -525,30 +562,33 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						status = 204
 					} else if (ex.requestMethod.equals("POST", true)) {
 						val q = parseQuery(ex.requestURI.rawQuery)
-						val node = q["node"]?.toIntOrNull()
+						val nodeParam = q["node"]?.toIntOrNull()
 						val mode = q["mode"]?.toIntOrNull()
 						val legacy = q["legacy"]?.let { it == "1" || it.equals("true", true) }
-						if (node == null || node !in 0..14 || (mode == null && legacy == null)) {
+						if (nodeParam == null || (nodeParam != -1 && nodeParam !in 0..14) || (mode == null && legacy == null)) {
 							status = 400
-							body = "{\"ok\":false,\"error\":\"need node 0..14 and mode 0..4 or legacy 0|1\"}"
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1 and mode 0..4 or legacy 0|1\"}"
 						} else if (mode != null && mode !in 0..4) {
 							status = 400
 							body = "{\"ok\":false,\"error\":\"mode must be 0..4\"}"
 						} else {
-							if (mode != null) {
-								outbound.add(
-									RebocapMessages.syncData(
-										RebocapMessages.CMD_MERGE_MODE, node, nextMsg(),
-										floatArrayOf(0f, 0f, 0f), 1.0f, mode, 0,
-									),
-								)
-								LogManager.info("[Rebocap] Node $node AHRS merge mode -> $mode")
+							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 }.sorted() else listOf(nodeParam)
+							for (node in targets) {
+								if (mode != null) {
+									outbound.add(
+										RebocapMessages.syncData(
+											RebocapMessages.CMD_MERGE_MODE, node, nextMsg(),
+											floatArrayOf(0f, 0f, 0f), 1.0f, mode, 0,
+										),
+									)
+									LogManager.info("[Rebocap] Node $node AHRS merge mode -> $mode")
+								}
+								if (legacy != null) {
+									outbound.add(RebocapMessages.syncAhrsMode(node, nextMsg(), if (legacy) 10 else 0))
+									LogManager.info("[Rebocap] Node $node use_legacy_ahrs -> $legacy")
+								}
 							}
-							if (legacy != null) {
-								outbound.add(RebocapMessages.syncAhrsMode(node, nextMsg(), if (legacy) 10 else 0))
-								LogManager.info("[Rebocap] Node $node use_legacy_ahrs -> $legacy")
-							}
-							body = "{\"ok\":true}"
+							body = "{\"ok\":true,\"nodes\":${targets.joinToString(",", "[", "]")}}"
 						}
 					} else {
 						status = 405
@@ -573,25 +613,34 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						status = 204
 					} else if (ex.requestMethod.equals("POST", true)) {
 						val q = parseQuery(ex.requestURI.rawQuery)
-						val node = q["node"]?.toIntOrNull()
+						val nodeParam = q["node"]?.toIntOrNull()
 						val value = q["value"]?.toIntOrNull()
-						val cal = if (node != null) calibrator.magCal(node) else null
-						if (node == null || node !in 0..14 || value == null || value !in 1..40) {
+						if (nodeParam == null || (nodeParam != -1 && nodeParam !in 0..14) || value == null || value !in 1..40) {
 							status = 400
-							body = "{\"ok\":false,\"error\":\"need node 0..14 and value 1..40\"}"
-						} else if (cal == null) {
-							status = 409
-							body = "{\"ok\":false,\"error\":\"no magnetometer calibration known for node $node; run magnetometer calibration first\"}"
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1 and value 1..40\"}"
 						} else {
-							// Same frame as the app: MAG_OFFSET with current offsets/scale and mag_reject = 41 - value.
-							outbound.add(
-								RebocapMessages.syncData(
-									RebocapMessages.CMD_MAG_OFFSET, node, nextMsg(),
-									f3 = cal.first, scale = cal.second, mergeMode = 0, magReject = 41 - value,
-								),
-							)
-							LogManager.info("[Rebocap] Node $node anti-magnetic value -> $value (wire ${41 - value})")
-							body = "{\"ok\":true,\"wireValue\":${41 - value}}"
+							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 && nodes[it]?.tracker != null }.sorted() else listOf(nodeParam)
+							val missing = targets.filter { calibrator.magCal(it) == null }
+							if (targets.isEmpty()) {
+								status = 400
+								body = "{\"ok\":false,\"error\":\"no active trackers\"}"
+							} else if (missing.isNotEmpty()) {
+								status = 409
+								body = "{\"ok\":false,\"error\":\"no magnetometer calibration known for node(s) ${missing.joinToString(", ")}; run magnetometer calibration first\"}"
+							} else {
+								for (node in targets) {
+									val cal = calibrator.magCal(node) ?: continue
+									// Same frame as the app: MAG_OFFSET with current offsets/scale and mag_reject = 41 - value.
+									outbound.add(
+										RebocapMessages.syncData(
+											RebocapMessages.CMD_MAG_OFFSET, node, nextMsg(),
+											f3 = cal.first, scale = cal.second, mergeMode = 0, magReject = 41 - value,
+										),
+									)
+									LogManager.info("[Rebocap] Node $node anti-magnetic value -> $value (wire ${41 - value})")
+								}
+								body = "{\"ok\":true,\"wireValue\":${41 - value},\"nodes\":${targets.joinToString(",", "[", "]")}}"
+							}
 						}
 					} else {
 						status = 405
@@ -601,6 +650,102 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					if (status != 204) ex.responseBody.use { it.write(bytes) }
 				} catch (e: Exception) {
 					LogManager.warning("[Rebocap] Anti-mag API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			// RF transmit power (MsgSyncRFPower cmd 9 / 0x91, byte at body[23]).
+			// The app's ReadUtil.send_update_rf_power(showPower) maps showPower 0..18 to
+			// wire value 28 - showPower (device default wire 18 = showPower 10).
+			server.createContext("/rebocap/rfpower") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val nodeParam = q["node"]?.toIntOrNull()
+						val value = q["value"]?.toIntOrNull()
+						if (nodeParam == null || (nodeParam != -1 && nodeParam !in 0..14) || value == null || value !in 0..18) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1 and value 0..18\"}"
+						} else {
+							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 }.sorted() else listOf(nodeParam)
+							val wire = 28 - value
+							for (node in targets) outbound.add(RebocapMessages.rfPower(node, nextMsg(), wire))
+							LogManager.info("[Rebocap] RF power -> $value (wire $wire) for nodes $targets")
+							body = "{\"ok\":true,\"wireValue\":$wire,\"nodes\":${targets.joinToString(",", "[", "]")}}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] RF power API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			// Tracker power / sleep controls:
+			//   POST /rebocap/power?node=N|-1&action=off|restart|wake|activate
+			//   off      = MsgSyncShutDown (0x07, body[11]=0, sec=0) — full power-off; trackers
+			//              generally need a physical button press to come back on.
+			//   restart  = MsgSyncShutDown restart variant (0x07, body[11]=0x23)
+			//   activate = 0x20 activate_node (zero payload) for the target node(s)
+			//   wake     = broadcast 0x27 host heartbeat + 0x20 activate_node for each node
+			server.createContext("/rebocap/power") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val nodeParam = q["node"]?.toIntOrNull()
+						val action = q["action"]?.lowercase() ?: ""
+						if (nodeParam == null || (nodeParam != -1 && nodeParam !in 0..14)) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1\"}"
+						} else if (action !in listOf("off", "restart", "wake", "activate")) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"action must be off, restart, wake or activate\"}"
+						} else {
+							// Mute tap detection around power/restart commands so reboot acceleration
+							// transients don't fire SlimeVR tap gestures (e.g. unintended yaw reset).
+							tapSuppressUntil = System.currentTimeMillis() + 5000L
+							for (st in nodes.values) st.tracker?.tapAccelGain = 0f
+							val targets = if (nodeParam == -1) nodes.keys.filter { it in 0..14 }.sorted() else listOf(nodeParam)
+							if (action == "wake") {
+								// broadcast heartbeat (same 0x27 frame as the app's wake_up)
+								outbound.add(RebocapMessages.shutdown(0xC8, nextMsg(), restart = false, shutdownSec = 180, pkgType = 7, cmd = 2))
+							}
+							for (node in targets) {
+								when (action) {
+									"off" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = false, shutdownSec = 0))
+									"restart" -> outbound.add(RebocapMessages.shutdown(node, nextMsg(), restart = true, shutdownSec = 0))
+									"activate", "wake" -> outbound.add(RebocapMessages.activateNode(node, nextMsg(), ByteArray(20)))
+								}
+							}
+							LogManager.info("[Rebocap] Power action '$action' for nodes $targets")
+							body = "{\"ok\":true,\"action\":\"$action\",\"nodes\":${targets.joinToString(",", "[", "]")}}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Power API error: ${e.message}")
 				} finally {
 					ex.close()
 				}
@@ -862,8 +1007,14 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 				// 0x09 / 0x19: body[0x0b..0x1a] (frame[13..28]) is the 16-byte chip id,
 				// which is also the XOR whitening pad for this node's 0x18 frames.
 				st.chipPad = pad
+				// body[0x1b..0x1d] (frame[29..31]) = tracker-reported LED RGB (also a delivery probe).
+				st.reportedRgb = intArrayOf(frame[29].toInt() and 0xFF, frame[30].toInt() and 0xFF, frame[31].toInt() and 0xFF)
 				// body[4..6] (frame[6..8]) = raw gyro X,Y,Z as signed int8 (for gyro bias calibration).
-				calibrator.onGyro(node, frame[6].toInt(), frame[7].toInt(), frame[8].toInt())
+				val gx = frame[6].toInt()
+				val gy = frame[7].toInt()
+				val gz = frame[8].toInt()
+				st.gyroRaw = intArrayOf(gx, gy, gz)
+				calibrator.onGyro(node, gx, gy, gz)
 			}
 			// body[8] (frame[10]) is the signed RSSI indicator; native computes
 			// EWMA(0.7/0.3) of (value - 110) in dBm.
@@ -932,6 +1083,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		val uy = my * MAG_UT_SCALE
 		val uz = mz * MAG_UT_SCALE
 		st.magUT = floatArrayOf(ux, uy, uz)
+		st.rawMag = intArrayOf(mx, my, mz)
 		tracker.setMagVector(Vector3(ux * 10f, uy * 10f, uz * 10f)) // 1 uT = 0.1 mGauss
 		calibrator.onMag(node, mx.toDouble(), my.toDouble(), mz.toDouble())
 
@@ -943,6 +1095,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		}
 		st.lastQ = q
 		val out = rebocapToSlimeVR(q)
+		st.outQuat = out
 		if (tracker.status == TrackerStatus.TIMED_OUT || tracker.status == TrackerStatus.DISCONNECTED) {
 			tracker.status = TrackerStatus.OK
 		}
@@ -960,8 +1113,12 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		val linY = ayB - upBody.y
 		val linZ = azB - upBody.z
 		tracker.setAcceleration(Vector3(linX, linY, linZ))
+		// Tap detection is muted briefly after power/restart commands (reboot accel transient).
+		tracker.tapAccelGain = if (now < tapSuppressUntil) 0f else 4f
 		val linG = kotlin.math.sqrt(linX * linX + linY * linY + linZ * linZ)
 		st.linAccelG = linG
+		st.accelTotalG = kotlin.math.sqrt(axB * axB + ayB * ayB + azB * azB)
+		st.frameCount++
 		// Diagnostic: keep a short-lived peak and log noticeable impacts (tap debugging).
 		if (now - st.peakAccelAt > 600L) {
 			st.peakAccelG = 0f
@@ -1004,6 +1161,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		// Also allow a slightly longer gap between taps (0.54 s per tap instead of 0.3 s).
 		tracker.tapAccelGain = 4f
 		tracker.tapWindowScale = 1.8f
+		if (System.currentTimeMillis() < tapSuppressUntil) tracker.tapAccelGain = 0f
 		device.trackers[0] = tracker
 		st.device = device
 		st.tracker = tracker
