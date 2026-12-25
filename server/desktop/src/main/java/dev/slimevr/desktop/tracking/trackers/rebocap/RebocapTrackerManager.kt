@@ -306,6 +306,16 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	private val nodeIdLock = Any()
 	private var nodeIdJob: NodeIdJob? = null
 	private var nodeIdResult: NodeIdResult? = null
+	// Chip ID -> original/default node ID, persisted in rebocap-ids.txt. First node ID
+	// at which a chip is seen becomes its remembered default; node ID changes never
+	// overwrite it, so trackers can be restored automatically later.
+	private val defaultNodeByChip = ConcurrentHashMap<String, Int>()
+	private var idsConfigLoaded = false
+	// Queued node-ID moves (from -> to) for "restore default IDs" (handles swaps via temp IDs).
+	private val restoreQueue = ArrayDeque<Pair<Int, Int>>()
+	private var restoreActive = false
+	private var restoreMessage = ""
+	private var restoreNextAt = 0L
 
 	/** Queue a node-ID change (old node active, new ID currently unused). Returns null or an error string. */
 	private fun requestNodeIdChange(oldId: Int, newId: Int): String? {
@@ -342,6 +352,9 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					.append(",\"phase\":\"$phase\"")
 					.append(",\"message\":\"${job.lastMessage.replace("\"", "'")}\"")
 			}
+			sb.append(",\"restoring\":").append(restoreActive)
+				.append(",\"remaining\":").append(restoreQueue.size)
+				.append(",\"restoreMessage\":\"${restoreMessage.replace("\"", "'")}\"")
 			sb.append(",\"result\":")
 			if (res == null) {
 				sb.append("null")
@@ -411,6 +424,195 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			identifyUntil.remove(job.oldId)
 			saveRgbConfig() // keep rebocap-rgb.txt in sync with the new node number
 		}
+		synchronized(nodeIdLock) {
+			if (restoreActive) {
+				if (ok) {
+					restoreNextAt = System.currentTimeMillis() + 800L
+					advanceRestore()
+				} else {
+					restoreActive = false
+					restoreQueue.clear()
+					restoreMessage = "restore failed: no confirmation for node ${job.oldId} -> ${job.newId}"
+					LogManager.warning("[Rebocap] Restore default IDs failed: ${restoreMessage}")
+				}
+			}
+		}
+	}
+
+	private fun chipHex(pad: ByteArray): String = pad.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+	private fun idsConfigFile(): java.io.File? {
+		val appData = System.getenv("APPDATA") ?: return null
+		return java.io.File(appData, "dev.slimevr.SlimeVR\\rebocap-ids.txt")
+	}
+
+	private fun ensureIdsConfigLoaded() {
+		if (idsConfigLoaded) return
+		synchronized(nodeIdLock) {
+			if (idsConfigLoaded) return
+			idsConfigLoaded = true
+			val file = idsConfigFile() ?: return
+			if (!file.isFile) return
+			try {
+				file.readLines().forEach { line ->
+					val parts = line.trim().split("=")
+					if (parts.size == 2) {
+						val chip = parts[0].trim().lowercase()
+						val id = parts[1].trim().toIntOrNull()
+						if (chip.length == 32 && id != null && id in 0..14) defaultNodeByChip[chip] = id
+					}
+				}
+				if (defaultNodeByChip.isNotEmpty()) {
+					LogManager.info("[Rebocap] Remembered ${defaultNodeByChip.size} tracker chip ID(s) from rebocap-ids.txt")
+				}
+			} catch (e: Exception) {
+				LogManager.warning("[Rebocap] Failed to read rebocap-ids.txt: ${e.message}")
+			}
+		}
+	}
+
+	private fun saveIdsConfig() {
+		val file = idsConfigFile() ?: return
+		try {
+			file.parentFile?.mkdirs()
+			val text = defaultNodeByChip.entries.sortedBy { it.key }.joinToString("\n") { "${it.key}=${it.value}" }
+			file.writeText(text + if (text.isEmpty()) "" else "\n")
+		} catch (e: Exception) {
+			LogManager.warning("[Rebocap] Could not save rebocap-ids.txt: ${e.message}")
+		}
+	}
+
+	/** Remember the first node ID a chip is seen at (its original/default ID). */
+	private fun rememberTrackerChip(node: Int, pad: ByteArray) {
+		ensureIdsConfigLoaded()
+		val hex = chipHex(pad)
+		val prev = synchronized(nodeIdLock) { defaultNodeByChip.putIfAbsent(hex, node) }
+		if (prev == null) {
+			saveIdsConfig()
+			LogManager.info("[Rebocap] Remembered tracker chip $hex default node $node")
+		}
+	}
+
+	/** Plan a restore: targetNode=null restores all online trackers, else just that node. */
+	private fun planRestore(targetNode: Int?): Pair<ArrayDeque<Pair<Int, Int>>, String?> {
+		ensureIdsConfigLoaded()
+		val active = nodes.entries.filter { it.value.tracker != null && it.value.chipPad != null }
+		val chipOfNode = HashMap<Int, String>()
+		val cur = HashMap<String, Int>()
+		val def = HashMap<String, Int>()
+		for ((n, st) in active) {
+			val hex = chipHex(st.chipPad!!)
+			chipOfNode[n] = hex
+			cur[hex] = n
+			synchronized(nodeIdLock) { defaultNodeByChip[hex] }?.let { def[hex] = it }
+		}
+		val plan = ArrayDeque<Pair<Int, Int>>()
+		if (targetNode != null) {
+			val hex = chipOfNode[targetNode] ?: return Pair(plan, "node $targetNode is not active")
+			val d = def[hex] ?: return Pair(plan, "no remembered default ID for node $targetNode's chip")
+			if (d == targetNode) return Pair(plan, null)
+			if (active.any { it.key == d }) return Pair(plan, "default node $d is currently in use")
+			plan.add(targetNode to d)
+			return Pair(plan, null)
+		}
+		if (cur.isEmpty()) return Pair(plan, "no active trackers")
+		val online = cur.keys.toSet()
+		val failed = HashSet<String>()
+		val temp = HashMap(cur)
+		while (true) {
+			val occ = HashMap<Int, String>()
+			for ((chip, n) in temp) occ[n] = chip
+			var moved = false
+			for (chip in online.sortedBy { temp[it] ?: 99 }) {
+				if (chip in failed) continue
+				val target = def[chip] ?: continue
+				val nodeNow = temp[chip] ?: continue
+				if (nodeNow == target) continue
+				val holder = occ[target]
+				if (holder != null && holder != chip) continue
+				plan.add(nodeNow to target)
+				temp[chip] = target
+				moved = true
+				break
+			}
+			if (moved) continue
+			val pending = online.filter { it !in failed && def[it] != null && temp[it] != def[it] }
+			if (pending.isEmpty()) break
+			var victim: String? = null
+			var unresolvable = false
+			for (chip in pending.sorted()) {
+				val target = def[chip] ?: continue
+				val holder = occ[target]
+				if (holder == null || holder == chip) continue
+				// If the holder is already at its own default or cannot move, we can't free target.
+				if (temp[holder] == def[holder] || holder in failed) {
+					failed.add(chip)
+					unresolvable = true
+					break
+				}
+				if (victim == null) victim = chip
+			}
+			if (unresolvable) continue
+			val v = victim ?: break
+			val occupiedTargets = def.values.toSet()
+			val free = (0..14).firstOrNull { it !in occ && it !in occupiedTargets }
+				?: (0..14).firstOrNull { it !in occ }
+			if (free == null) break
+			plan.add(temp[v]!! to free)
+			temp[v] = free
+		}
+		return Pair(plan, null)
+	}
+
+	private fun advanceRestore() {
+		var toStart: Pair<Int, Int>? = null
+		var failedMsg: String? = null
+		synchronized(nodeIdLock) {
+			if (!restoreActive) return
+			if (nodeIdJob != null) return
+			// Give the tracker a short settle time after its previous ID change;
+			// sending the next 0x23 immediately can be missed.
+			if (System.currentTimeMillis() < restoreNextAt) return
+			val next = restoreQueue.removeFirstOrNull()
+			if (next == null) {
+				restoreActive = false
+				restoreMessage = "restore finished"
+				LogManager.info("[Rebocap] Restore default IDs finished")
+				return
+			}
+			toStart = next
+			restoreMessage = "restoring ${next.first} -> ${next.second} (${restoreQueue.size + 1} move(s) left)"
+		}
+		val (from, to) = toStart ?: return
+		val err = requestNodeIdChange(from, to)
+		if (err != null) {
+			synchronized(nodeIdLock) {
+				restoreActive = false
+				restoreQueue.clear()
+				restoreMessage = "restore failed: $err"
+			}
+			failedMsg = err
+		}
+		if (failedMsg != null) LogManager.warning("[Rebocap] Restore default IDs failed: $failedMsg")
+	}
+
+	private fun startRestore(targetNode: Int?): String? {
+		synchronized(nodeIdLock) {
+			if (nodeIdJob != null || restoreActive) return "another node ID change is already in progress"
+		}
+		val (plan, err) = planRestore(targetNode)
+		if (err != null) return err
+		if (plan.isEmpty()) return "no node ID changes needed"
+		synchronized(nodeIdLock) {
+			restoreQueue.clear()
+			restoreQueue.addAll(plan)
+			restoreActive = true
+			restoreNextAt = System.currentTimeMillis() + 500L
+			restoreMessage = "restore queued (${plan.size} move(s))"
+		}
+		LogManager.info("[Rebocap] Restore default IDs plan: ${plan.joinToString(", ") { "${it.first}->${it.second}" }}")
+		advanceRestore()
+		return null
 	}
 
 	/** Called when a 0x09/0x19 chip-id frame arrives: detects the tracker under its new node ID. */
@@ -513,6 +715,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					}
 					try {
 						processNodeIdJob(dongle, now)
+						advanceRestore()
 					} catch (e: IOException) {
 						LogManager.warning("[Rebocap] Failed to write node-ID frame: ${e.message}")
 					}
@@ -712,7 +915,11 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
 						st.fw?.let { sb.append("\"firmware\":").append(it).append(",") }
 						st.chipPad?.let { pad ->
-							sb.append("\"chipId\":\"").append(pad.joinToString("") { "%02x".format(it.toInt() and 0xFF) }).append("\",")
+							val hex = chipHex(pad)
+							sb.append("\"chipId\":\"").append(hex).append("\",")
+							synchronized(nodeIdLock) { defaultNodeByChip[hex] }?.let {
+								sb.append("\"defaultId\":").append(it).append(",")
+							}
 						}
 						st.outQuat?.let { q ->
 							sb.append("\"quat\":[")
@@ -1087,6 +1294,50 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					ex.close()
 				}
 			}
+			// Restore remembered default node IDs (stored per chip ID in rebocap-ids.txt).
+			// POST /rebocap/restoreids?node=N|-1  (N = one tracker, -1 = all online trackers)
+			// GET  /rebocap/restoreids           -> same status JSON as /rebocap/nodeid
+			server.createContext("/rebocap/restoreids") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					ex.responseHeaders.add("Access-Control-Allow-Headers", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("GET", true)) {
+						body = nodeIdStatusJson()
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val nodeParam = q["node"]?.toIntOrNull() ?: -1
+						if (nodeParam != -1 && nodeParam !in 0..14) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 or -1\"}"
+						} else {
+							val err = startRestore(if (nodeParam == -1) null else nodeParam)
+							if (err == null) {
+								body = "{\"ok\":true}"
+							} else if (err == "no node ID changes needed") {
+								body = "{\"ok\":true,\"message\":\"$err\"}"
+							} else {
+								status = if (err.contains("in progress")) 409 else 400
+								body = "{\"ok\":false,\"error\":\"${err.replace("\"", "'")}\"}"
+							}
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Restore IDs API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
 			// Node-ID change over the air: normal 0x23 command variant with CRC-16 at body[30..31]
 			// (verified live on firmware v19: node 7 -> 8 -> 7, persisted in tracker flash).
 			//   GET  /rebocap/nodeid                       -> {"busy":..,"phase":..,"message":..,"result":..}
@@ -1395,6 +1646,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 				// 0x09 / 0x19: body[0x0b..0x1a] (frame[13..28]) is the 16-byte chip id,
 				// which is also the XOR whitening pad for this node's 0x18 frames.
 				st.chipPad = pad
+				rememberTrackerChip(node, pad)
 				// body[0x1b..0x1d] (frame[29..31]) = tracker-reported LED RGB (also a delivery probe).
 				st.reportedRgb = intArrayOf(frame[29].toInt() and 0xFF, frame[30].toInt() and 0xFF, frame[31].toInt() and 0xFF)
 				// body[4..6] (frame[6..8]) = raw gyro X,Y,Z as signed int8 (for gyro bias calibration).

@@ -308,6 +308,7 @@ export function TrackerSettingsPage() {
     batteryPct?: number;
     batteryVoltageV?: number;
     batteryRawMv?: number;
+    defaultId?: number;
     mergeStatus?: number;
     statusFlags?: number;
     freqOffset?: number;
@@ -321,6 +322,9 @@ export function TrackerSettingsPage() {
 
   const [rebocapNodeId, setRebocapNodeId] = useState<{
     busy: boolean;
+    restoring?: boolean;
+    remaining?: number;
+    restoreMessage?: string;
     oldId?: number;
     newId?: number;
     sweepX?: number;
@@ -905,6 +909,18 @@ export function TrackerSettingsPage() {
                       </div>
                     </div>
                     <div className="flex justify-between gap-2">
+                      <Typography>Default / original node ID</Typography>
+                      <Typography>
+                        {rebocapStatus.defaultId != null
+                          ? `${rebocapStatus.defaultId}${
+                              rebocapStatus.defaultId === rebocapNode
+                                ? ' (current)'
+                                : ' (remembered)'
+                            }`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
                       <Typography>Battery voltage (tracker)</Typography>
                       <Typography>
                         {rebocapStatus.batteryVoltageV != null
@@ -1137,6 +1153,23 @@ export function TrackerSettingsPage() {
                     >
                       Change ID
                     </button>
+                    {rebocapStatus?.defaultId != null &&
+                      rebocapStatus.defaultId !== rebocapNode && (
+                        <button
+                          type="button"
+                          disabled={
+                            !!rebocapNodeId?.busy || !!rebocapNodeId?.restoring
+                          }
+                          onClick={() =>
+                            postRebocap(
+                              `/rebocap/restoreids?node=${rebocapNode}`
+                            )
+                          }
+                          className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-2 py-1 rounded-md text-sm"
+                        >
+                          Restore default ID ({rebocapStatus.defaultId})
+                        </button>
+                      )}
                   </div>
                   {pendingNodeId !== null && (
                     <div className="flex flex-col gap-1 rounded-md bg-background-50/60 p-2">
@@ -1164,7 +1197,12 @@ export function TrackerSettingsPage() {
                       </div>
                     </div>
                   )}
-                  {rebocapNodeId?.busy ? (
+                  {rebocapNodeId?.restoring ? (
+                    <Typography>
+                      {rebocapNodeId.restoreMessage} ({rebocapNodeId.remaining}{' '}
+                      move(s) left)
+                    </Typography>
+                  ) : rebocapNodeId?.busy ? (
                     <Typography>
                       {rebocapNodeId.phase}: {rebocapNodeId.message}
                     </Typography>

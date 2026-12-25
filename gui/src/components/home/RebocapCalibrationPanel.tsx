@@ -37,6 +37,14 @@ type RebocapReceiver = {
   banks?: Record<string, { validity: number; slots: number[] }>;
 };
 
+type RebocapNodeIdStatus = {
+  busy?: boolean;
+  restoring?: boolean;
+  remaining?: number;
+  restoreMessage?: string;
+  result?: { ok: boolean; message: string } | null;
+};
+
 const NODE_LABELS: Record<number, string> = {
   0: 'Waist',
   1: 'Left Upper Leg',
@@ -72,6 +80,8 @@ export function RebocapCalibrationPanel() {
     RebocapNodeStatus
   > | null>(null);
   const [receiver, setReceiver] = useState<RebocapReceiver | null>(null);
+  const [nodeIdStatus, setNodeIdStatus] =
+    useState<RebocapNodeIdStatus | null>(null);
   const [msg, setMsg] = useState('');
   const [rfPower, setRfPower] = useState('10');
   const [confirmOffAll, setConfirmOffAll] = useState(false);
@@ -95,6 +105,12 @@ export function RebocapCalibrationPanel() {
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!cancelled && data) setReceiver(data);
+        })
+        .catch(() => undefined);
+      fetch('http://127.0.0.1:21111/rebocap/nodeid')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setNodeIdStatus(data);
         })
         .catch(() => undefined);
     };
@@ -216,6 +232,18 @@ export function RebocapCalibrationPanel() {
         >
           Reset orientation (all)
         </button>
+        <button
+          type="button"
+          disabled={!!nodeIdStatus?.busy || !!nodeIdStatus?.restoring}
+          title="Move every online tracker back to the node ID it was first seen at (remembered per chip ID)"
+          onClick={() => {
+            setMsg('Restoring default node IDs...');
+            post('/rebocap/restoreids?node=-1');
+          }}
+          className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-4 py-2 rounded-md"
+        >
+          Restore default IDs
+        </button>
         {confirmOffAll && (
           <div className="flex flex-wrap items-center gap-2 basis-full">
             <Typography color="secondary">
@@ -318,6 +346,11 @@ export function RebocapCalibrationPanel() {
               : ''}
           </Typography>
         </div>
+      )}
+      {nodeIdStatus?.restoring && (
+        <Typography>
+          {nodeIdStatus.restoreMessage} ({nodeIdStatus.remaining} move(s) left)
+        </Typography>
       )}
       {active ? (
         <Typography>
