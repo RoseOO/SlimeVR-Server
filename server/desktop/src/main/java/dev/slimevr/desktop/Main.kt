@@ -25,6 +25,7 @@ import dev.slimevr.desktop.platform.windows.WindowsNamedPipeBridge
 import dev.slimevr.desktop.platform.windows.WindowsNamedPipeRpcBridge
 import dev.slimevr.desktop.serial.DesktopSerialHandler
 import dev.slimevr.desktop.tracking.trackers.hid.DesktopHIDManager
+import dev.slimevr.desktop.tracking.trackers.rebocap.RebocapTrackerManager
 import dev.slimevr.tracking.trackers.Tracker
 import io.eiren.util.OperatingSystem
 import io.eiren.util.OperatingSystem.Companion.currentPlatform
@@ -175,6 +176,16 @@ fun main(args: Array<String>) {
 		DesktopHIDManager(
 			"Sensors HID service",
 		) { tracker: Tracker -> vrServer.registerTracker(tracker) }
+
+		// Native Rebocap USB dongle support (Windows WinUSB, VID_248A:PID_8002)
+		if (OperatingSystem.currentPlatform == OperatingSystem.WINDOWS) {
+			RebocapTrackerManager(
+				"Rebocap USB service",
+			) { tracker: Tracker -> vrServer.registerTracker(tracker) }.apply {
+				isDaemon = true
+				start()
+			}
+		}
 
 		Keybinding(vrServer)
 		val scanner = thread {

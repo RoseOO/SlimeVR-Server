@@ -172,6 +172,210 @@ export function TrackerSettingsPage() {
     checkForUpdate(currentFirmwareRelease, tracker?.device);
   const updateUnavailable = needUpdate === null;
 
+  // Native Rebocap trackers expose their LED colour through a small local HTTP
+  // control API (http://127.0.0.1:21111/rebocap/rgb) provided by SlimeVR Server.
+  const rebocapNode = useMemo(() => {
+    const hwId = tracker?.device?.hardwareInfo?.hardwareIdentifier as
+      | string
+      | undefined;
+    if (!hwId || !hwId.startsWith('rebocap:')) return null;
+    // Kotlin formats the identifier as "rebocap:%02X" (hex node number).
+    const n = parseInt(hwId.slice('rebocap:'.length), 16);
+    return Number.isFinite(n) && n >= 0 && n <= 14 ? n : null;
+  }, [tracker?.device?.hardwareInfo?.hardwareIdentifier]);
+
+  const [rebocapColor, setRebocapColor] = useState('#00ff00');
+  useEffect(() => {
+    if (rebocapNode === null) return undefined;
+    let cancelled = false;
+    fetch('http://127.0.0.1:21111/rebocap/rgb')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const c = data[String(rebocapNode)];
+        if (Array.isArray(c) && c.length >= 3) {
+          setRebocapColor(
+            '#' +
+              c
+                .slice(0, 3)
+                .map((v: number) =>
+                  Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')
+                )
+                .join('')
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [rebocapNode]);
+
+  const applyRebocapColor = () => {
+    if (rebocapNode === null) return;
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(rebocapColor);
+    if (!m) return;
+    const r = parseInt(m[1], 16);
+    const g = parseInt(m[2], 16);
+    const b = parseInt(m[3], 16);
+    fetch(
+      `http://127.0.0.1:21111/rebocap/rgb?node=${rebocapNode}&r=${r}&g=${g}&b=${b}`,
+      { method: 'POST' }
+    ).catch(() => undefined);
+  };
+
+  const identifyRebocap = () => {
+    if (rebocapNode === null) return;
+    fetch(
+      `http://127.0.0.1:21111/rebocap/identify?node=${rebocapNode}&seconds=8`,
+      { method: 'POST' }
+    ).catch(() => undefined);
+  };
+
+  const [rebocapStatus, setRebocapStatus] = useState<{
+    magMagnitudeUT?: number;
+    magUT?: number[];
+    batteryPct?: number;
+    rssiDbm?: number;
+    chipId?: string;
+  } | null>(null);
+
+  const [rebocapNodeId, setRebocapNodeId] = useState<{
+    busy: boolean;
+    oldId?: number;
+    newId?: number;
+    sweepX?: number;
+    phase?: string;
+    message?: string;
+    result?: {
+      oldId: number;
+      newId: number;
+      ok: boolean;
+      sweepX: number;
+      message: string;
+    } | null;
+  } | null>(null);
+  const [newNodeId, setNewNodeId] = useState('');
+
+  useEffect(() => {
+    if (rebocapNode === null) return undefined;
+    let cancelled = false;
+    const load = () => {
+      fetch('http://127.0.0.1:21111/rebocap/nodeid')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setRebocapNodeId(data);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = setInterval(load, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [rebocapNode]);
+
+  const changeRebocapNodeId = () => {
+    if (rebocapNode === null) return;
+    const n = parseInt(newNodeId, 10);
+    if (!Number.isFinite(n) || n < 0 || n > 14) {
+      setRebocapCalibMsg('Enter a new node ID between 0 and 14');
+      return;
+    }
+    if (n === rebocapNode) {
+      setRebocapCalibMsg('That is already this tracker node ID');
+      return;
+    }
+    if (
+      !window.confirm(
+        `Change this Rebocap tracker from node ${rebocapNode} to node ${n}?\n\nThis is written permanently to the tracker and dongle. Make sure node ${n} is unused.`
+      )
+    ) {
+      return;
+    }
+    fetch(`http://127.0.0.1:21111/rebocap/nodeid?node=${rebocapNode}&new=${n}`, {
+      method: 'POST',
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.ok) setRebocapCalibMsg(d.error ?? 'Node ID change failed to start');
+      })
+      .catch(() => setRebocapCalibMsg('Server not reachable'));
+  };
+
+  const [rebocapCalib, setRebocapCalib] = useState<{
+    active: {
+      type: string;
+      node: number;
+      remainingSec: number;
+      samples: number;
+    } | null;
+    last: Record<
+      string,
+      { type: string; ok: boolean; message?: string; samples?: number }
+    >;
+  } | null>(null);
+  const [rebocapCalibMsg, setRebocapCalibMsg] = useState('');
+
+  useEffect(() => {
+    if (rebocapNode === null) return undefined;
+    let cancelled = false;
+    const load = () => {
+      fetch('http://127.0.0.1:21111/rebocap/calibration')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setRebocapCalib(data);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = setInterval(load, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [rebocapNode]);
+
+  const startRebocapCalib = (type: 'gyro' | 'mag') => {
+    if (rebocapNode === null) return;
+    const seconds = type === 'gyro' ? 6 : 20;
+    setRebocapCalibMsg(
+      type === 'gyro'
+        ? 'Hold the tracker still...'
+        : 'Rotate the tracker slowly in all directions...'
+    );
+    fetch(
+      `http://127.0.0.1:21111/rebocap/calibrate?type=${type}&node=${rebocapNode}&seconds=${seconds}`,
+      { method: 'POST' }
+    )
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.ok) setRebocapCalibMsg(d.error ?? 'Calibration request failed');
+      })
+      .catch(() => setRebocapCalibMsg('Server not reachable'));
+  };
+
+  useEffect(() => {
+    if (rebocapNode === null) return undefined;
+    let cancelled = false;
+    const load = () => {
+      fetch('http://127.0.0.1:21111/rebocap/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (cancelled || !data) return;
+          setRebocapStatus(data[String(rebocapNode)] ?? null);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = setInterval(load, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [rebocapNode]);
+
   return (
     <form
       className="h-full overflow-y-auto"
@@ -292,6 +496,148 @@ export function TrackerSettingsPage() {
                   />
                 </Tooltip>
               )}
+            </div>
+          )}
+
+          {rebocapNode !== null && (
+            <div className="flex flex-col bg-background-70 p-3 rounded-lg gap-2">
+              <Typography variant="section-title">
+                Rebocap LED colour
+              </Typography>
+              <div className="flex items-center gap-3">
+                <input
+                  type="color"
+                  value={rebocapColor}
+                  onChange={(e) => setRebocapColor(e.target.value)}
+                  className="h-9 w-16 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+                <Typography>{rebocapColor.toUpperCase()}</Typography>
+                <button
+                  type="button"
+                  onClick={identifyRebocap}
+                  className="ml-auto bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+                >
+                  Identify (blink)
+                </button>
+                <button
+                  type="button"
+                  onClick={applyRebocapColor}
+                  className="bg-background-50 hover:bg-background-40 px-4 py-2 rounded-md"
+                >
+                  Apply
+                </button>
+              </div>
+              {rebocapStatus && (
+                <div className="flex flex-col gap-1 pt-2 border-t border-background-50">
+                  <div className="flex justify-between gap-2">
+                    <Typography>Magnetometer</Typography>
+                    <Typography>
+                      {rebocapStatus.magMagnitudeUT != null
+                        ? `${rebocapStatus.magMagnitudeUT.toFixed(1)} µT (${(rebocapStatus.magUT ?? [])
+                            .map((v) => v.toFixed(1))
+                            .join(', ')} µT)`
+                        : '--'}
+                    </Typography>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <Typography>Battery</Typography>
+                    <Typography>
+                      {rebocapStatus.batteryPct != null
+                        ? `${rebocapStatus.batteryPct.toFixed(0)}%`
+                        : '--'}
+                    </Typography>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <Typography>Signal (RSSI)</Typography>
+                    <Typography>
+                      {rebocapStatus.rssiDbm != null
+                        ? `${rebocapStatus.rssiDbm} dBm`
+                        : '--'}
+                    </Typography>
+                  </div>
+                  <div className="flex justify-between gap-1">
+                    <Typography>Chip ID</Typography>
+                    <Typography>
+                      <span className="font-mono text-xs break-all">
+                        {rebocapStatus.chipId ?? '--'}
+                      </span>
+                    </Typography>
+                  </div>
+                </div>
+              )}
+              <div className="flex flex-col gap-2 pt-2 border-t border-background-50">
+                <Typography variant="section-title">
+                  Rebocap calibration
+                </Typography>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!!rebocapCalib?.active}
+                    onClick={() => startRebocapCalib('gyro')}
+                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
+                  >
+                    Calibrate gyro (hold still)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!!rebocapCalib?.active}
+                    onClick={() => startRebocapCalib('mag')}
+                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
+                  >
+                    Calibrate magnetometer (rotate)
+                  </button>
+                </div>
+                {rebocapCalib?.active ? (
+                  <Typography>
+                    {rebocapCalib.active.type === 'gyro'
+                      ? 'Gyro calibration'
+                      : 'Magnetometer calibration'}{' '}
+                    running: {rebocapCalib.active.remainingSec.toFixed(0)}s left,{' '}
+                    {rebocapCalib.active.samples} samples
+                  </Typography>
+                ) : rebocapCalib?.last?.[String(rebocapNode)] ? (
+                  <Typography>
+                    {rebocapCalib.last[String(rebocapNode)].ok ? 'OK: ' : 'Failed: '}
+                    {rebocapCalib.last[String(rebocapNode)].message}
+                  </Typography>
+                ) : (
+                  rebocapCalibMsg && <Typography>{rebocapCalibMsg}</Typography>
+                )}
+              </div>
+              <div className="flex flex-col gap-2 pt-2 border-t border-background-50">
+                <Typography variant="section-title">
+                  Change node ID (advanced)
+                </Typography>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Typography>New node ID (0–14):</Typography>
+                  <input
+                    type="number"
+                    min={0}
+                    max={14}
+                    value={newNodeId}
+                    onChange={(e) => setNewNodeId(e.target.value)}
+                    className="w-16 bg-background-60 rounded px-2 py-1"
+                  />
+                  <button
+                    type="button"
+                    disabled={!!rebocapNodeId?.busy}
+                    onClick={changeRebocapNodeId}
+                    className="bg-background-50 hover:bg-background-40 disabled:opacity-50 px-3 py-2 rounded-md"
+                  >
+                    Change ID
+                  </button>
+                </div>
+                {rebocapNodeId?.busy ? (
+                  <Typography>
+                    {rebocapNodeId.phase}: {rebocapNodeId.message}
+                  </Typography>
+                ) : rebocapNodeId?.result ? (
+                  <Typography>
+                    {rebocapNodeId.result.ok ? 'OK: ' : 'Failed: '}
+                    {rebocapNodeId.result.message}
+                  </Typography>
+                ) : null}
+              </div>
             </div>
           )}
 

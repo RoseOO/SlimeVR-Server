@@ -120,6 +120,20 @@ class Tracker @JvmOverloads constructor(
 	// IMU: +z forward, +x left, +y up
 	// SlimeVR: +z backward, +x right, +y up
 	private var _acceleration = Vector3.NULL
+	/**
+	 * Multiplier applied to acceleration only inside SlimeVR's tap detection.
+	 * Sensors with a lower full-scale range (e.g. Rebocap's ±8 g accelerometer)
+	 * produce smaller tap spikes than the 6 g delta TapDetection expects, so
+	 * their acceleration can be boosted for tap gesture recognition without
+	 * changing the acceleration reported to the rest of the server.
+	 */
+	var tapAccelGain: Float = 1f
+	/**
+	 * Multiplier for the per-tap time window used by SlimeVR's tap detection.
+	 * Lower-rate / noisier accelerometer streams (e.g. Rebocap) need a bit more
+	 * time between taps to register multi-tap gestures reliably.
+	 */
+	var tapWindowScale: Float = 1f
 	private var _velocity = Vector3.NULL
 	private var _magVector = Vector3.NULL
 

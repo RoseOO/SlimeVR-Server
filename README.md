@@ -1,6 +1,14 @@
 # SlimeVR Server
 Server app for SlimeVR ecosystem
 
+## Rebocap native support (this fork)
+
+This fork adds native support for **Rebocap VR trackers** (USB dongle `VID_248A:PID_8002`, WinUSB) — no Rebocap app or bridge needed. See [REBOCAP.md](REBOCAP.md) for features, UI and local API details.
+
+Protocol reverse-engineering, captures, decrypted firmware and analysis tools live in the companion repo: **[RoseOO/Rebocap-RE](https://github.com/RoseOO/Rebocap-RE)**.
+
+---
+
 Server orchestrates communication between multiple sensors and integrations, like SteamVR.
 
 Sensors implementations:

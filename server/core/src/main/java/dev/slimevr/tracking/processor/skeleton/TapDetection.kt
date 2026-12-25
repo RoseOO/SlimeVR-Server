@@ -1,6 +1,7 @@
 package dev.slimevr.tracking.processor.skeleton
 
 import dev.slimevr.tracking.trackers.Tracker
+import io.eiren.util.logging.LogManager
 import java.util.*
 
 // class that monitors the acceleration of the waist, hip, chest or upper chest trackers to detect taps
@@ -18,7 +19,7 @@ class TapDetection(
 
 	private val accelList = LinkedList<FloatArray>()
 	private val tapTimestamps = LinkedList<Float>()
-	private var timeWindowNS = 0.3f * tapToComplete * NS_CONVERTER
+	private var timeWindowNS = 0.3f * tapToComplete * NS_CONVERTER * trackerToWatch.tapWindowScale
 	private var waitForLowAccel = false
 
 	// reset the lists for detecting taps
@@ -32,7 +33,7 @@ class TapDetection(
 	fun update() {
 		// get the acceleration of the tracker and add it to the list
 		val time = System.nanoTime().toFloat()
-		accelList.add(floatArrayOf(trackerToWatch.getAcceleration().len(), time))
+		accelList.add(floatArrayOf(trackerToWatch.getAcceleration().len() * trackerToWatch.tapAccelGain, time))
 
 		// remove old values from the list (if they are too old)
 		while (time - accelList.first()[1] > CLUMP_TIME_NS) {
@@ -46,6 +47,7 @@ class TapDetection(
 			// is needed before another tap can be added
 			tapTimestamps.add(time)
 			waitForLowAccel = true
+			LogManager.info("[TapDetection] Tap ${tapTimestamps.size}/$tapToComplete on ${trackerToWatch.name} (delta=$accelDelta)")
 		}
 
 		// if waiting for low accel
@@ -69,6 +71,7 @@ class TapDetection(
 		}
 
 		if (tapTimestamps.size >= tapToComplete) {
+			LogManager.info("[TapDetection] $tapToComplete taps completed on ${trackerToWatch.name}, triggering action")
 			onTapCompleted()
 			reset()
 		}
@@ -110,6 +113,9 @@ class TapDetection(
 			skeleton.leftFootTracker,
 			skeleton.rightFootTracker,
 		)
+		// Keep the body-movement check in real acceleration units: tapAccelGain is only
+		// meant to boost the watched tracker's tap spike, not to make neighbouring
+		// trackers look like the user is moving.
 		val numMovingTrackers = trackersToCheck.count {
 			it != null && it != trackerToExclude && it.getAcceleration().lenSq() > ALLOWED_BODY_ACCEL_SQUARED
 		}

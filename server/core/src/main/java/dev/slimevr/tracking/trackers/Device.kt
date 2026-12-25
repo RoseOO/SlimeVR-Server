@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 enum class DeviceOrigin {
 	HID,
+	REBOCAP,
 	UDP,
 	VRCHAT,
 	OSC,

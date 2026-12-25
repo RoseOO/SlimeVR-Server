@@ -1,0 +1,1069 @@
+package dev.slimevr.desktop.tracking.trackers.rebocap
+
+import dev.slimevr.VRServer
+import dev.slimevr.tracking.trackers.Tracker
+import dev.slimevr.tracking.trackers.TrackerPosition
+import dev.slimevr.tracking.trackers.TrackerStatus
+import dev.slimevr.tracking.trackers.rebocap.RebocapDevice
+import dev.slimevr.tracking.trackers.udp.IMUType
+import dev.slimevr.tracking.trackers.udp.MagnetometerStatus
+import dev.slimevr.tracking.trackers.udp.TrackerDataType
+import io.eiren.util.logging.LogManager
+import io.github.axisangles.ktmath.Quaternion
+import io.github.axisangles.ktmath.Vector3
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.function.Consumer
+
+/**
+ * Reads the Rebocap RX USB dongle (WinUSB, VID 248A:PID 8002) directly and
+ * registers each Rebocap tracker as a native SlimeVR tracker. No Rebocap
+ * software, driver, bridge or UDP emulation is involved.
+ *
+ * Wire protocol (36-byte frames: AE AE <32-byte body> FA FA), as verified against
+ * the Rebocap native core (analysis/decomp_native_report.md):
+ *   body[0]     0x18 (any type with low nibble 8) = live IMU frame (~60 Hz per node)
+ *   body[2]     Rebocap node number 0..14
+ *   body[6..29] XOR-whitened: un-whiten with a 16-byte pad = body[0x0b..0x1a] of
+ *               the node's latest 0x09/0x19 frame, plus the u16 key at body[0x1e..0x1f].
+ *               After un-whitening:
+ *   body[6..13] quaternion W,X,Y,Z (4x int16 LE, /30000, norm must be 0.99..1.01)
+ *   body[14..19] accelerometer X,Y,Z (int16 LE, remapped (y,x,-z) by Rebocap)
+ *   body[20..25] magnetometer X,Y,Z (int16 LE, ~0.0015 gauss per count)
+ *   0x09/0x19 frames carry the 16-byte chip id (whitening pad) at body[0x0b..0x1a],
+ *   raw gyro at body[4..6] and RSSI (signed int8) at body[8].
+ *   Status frame 0xE9 (dongle fw v10) / 0xF9 (v9): body[0x15..0x16] = signed 13-bit
+ *   battery value (x0.05 = percent), body[0x17..0x18] = tracker fw version (u16 LE).
+ *
+ * Host -> dongle: 0x27 wake_up every 15 s (trackers sleep after ~3 min without
+ * it) and 0x20 activate_node for trackers that were streaming and went silent.
+ */
+class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer<Tracker>) : Thread(name) {
+	private class NodeState(var node: Int) {
+		/** 16-byte whitening pad = body[0x0b..0x1a] of the latest 0x09/0x19 frame. */
+		@Volatile
+		var chipPad: ByteArray? = null
+		var lastQ: Quart? = null
+		@Volatile
+		var device: RebocapDevice? = null
+		@Volatile
+		var tracker: Tracker? = null
+		@Volatile
+		var fw: Int? = null
+		@Volatile
+		var batteryPct: Float? = null
+		@Volatile
+		var rssi: Int? = null
+		var rssiEwma: Float = -80f
+		@Volatile
+		var magUT: FloatArray? = null
+		@Volatile
+		var linAccelG: Float = 0f
+		@Volatile
+		var peakAccelG: Float = 0f
+		var peakAccelAt: Long = 0
+		var lastAccelLog: Long = 0
+		var lastSeen: Long = 0
+		var lastActivate: Long = 0
+	}
+
+	private val nodes = ConcurrentHashMap<Int, NodeState>()
+	private val rx = ByteArrayOutputStream()
+	private var msgNum = 0
+	private val calibrator = RebocapCalibrator()
+	// Frames requested by HTTP endpoints (AHRS mode, anti-magnetic strength, ...),
+	// written by the dongle reader thread to avoid concurrent USB writes.
+	private val outbound = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+
+	// ---- Node-ID change state (0x23 authenticated write, see analysis/decomp_nodeid_auth_report.md) ----
+	private class NodeIdJob(val oldId: Int, val newId: Int, val chipId: ByteArray, val startMs: Long) {
+		@Volatile
+		var phase: Int = 0 // 0 = CHECK-2 sweep, 1 = waiting for tracker confirmation, 2 = done
+		@Volatile
+		var sweepX: Int = 0
+		@Volatile
+		var lastMessage: String = ""
+		@Volatile
+		var finishAt: Long = 0L
+		var nextSendAt: Long = 0L
+	}
+	private data class NodeIdResult(val oldId: Int, val newId: Int, val ok: Boolean, val message: String, val sweepX: Int)
+	private val nodeIdLock = Any()
+	private var nodeIdJob: NodeIdJob? = null
+	private var nodeIdResult: NodeIdResult? = null
+
+	/** Queue a node-ID change (old node active, new ID currently unused). Returns null or an error string. */
+	private fun requestNodeIdChange(oldId: Int, newId: Int): String? {
+		if (oldId !in 0..14 || newId !in 0..14) return "node and new must be 0..14"
+		if (oldId == newId) return "new node ID is the same as the current one"
+		val st = nodes[oldId]
+		if (st == null || st.tracker == null) return "node $oldId is not active"
+		val chip = st.chipPad?.copyOf() ?: return "chip id for node $oldId is not known yet"
+		val used = nodes[newId]
+		if (used != null && (used.chipPad != null || used.tracker != null)) return "node $newId is already in use"
+		synchronized(nodeIdLock) {
+			if (nodeIdJob != null) return "another node ID change is already in progress"
+			nodeIdJob = NodeIdJob(oldId, newId, chip, System.currentTimeMillis())
+			nodeIdResult = null
+			val job = nodeIdJob!!
+			job.lastMessage = "starting CHECK-2 sweep"
+			job.nextSendAt = System.currentTimeMillis()
+		}
+		LogManager.info("[Rebocap] Node ID change requested: $oldId -> $newId")
+		return null
+	}
+
+	private fun nodeIdStatusJson(): String {
+		synchronized(nodeIdLock) {
+			val job = nodeIdJob
+			val res = nodeIdResult
+			val sb = StringBuilder("{")
+			sb.append("\"busy\":").append(job != null)
+			if (job != null) {
+				val phase = if (job.phase == 0) "CHECK-2 sweep ${job.sweepX}/255" else "waiting for tracker confirmation"
+				sb.append(",\"oldId\":").append(job.oldId)
+					.append(",\"newId\":").append(job.newId)
+					.append(",\"sweepX\":").append(job.sweepX)
+					.append(",\"phase\":\"$phase\"")
+					.append(",\"message\":\"${job.lastMessage.replace("\"", "'")}\"")
+			}
+			sb.append(",\"result\":")
+			if (res == null) {
+				sb.append("null")
+			} else {
+				sb.append("{\"oldId\":${res.oldId},\"newId\":${res.newId},\"ok\":${res.ok},\"sweepX\":${res.sweepX},\"message\":\"${res.message.replace("\"", "'")}\"}")
+			}
+			sb.append("}")
+			return sb.toString()
+		}
+	}
+
+	/** Called from the dongle reader loop: advances the node-ID change state machine. */
+	private fun processNodeIdJob(dongle: RebocapDongle, now: Long) {
+		val job = synchronized(nodeIdLock) { nodeIdJob } ?: return
+		if (job.phase == 2) return
+		if (now < job.nextSendAt) return
+		if (job.phase == 0) {
+			if (job.sweepX >= 256) {
+				job.phase = 1
+				job.finishAt = now + 500L
+				job.lastMessage = "waiting for tracker confirmation"
+				return
+			}
+			// Tracker-addressed host frames (body[3] < 0xC8) are forwarded verbatim by the
+			// dongle's generic RF path; no dongle host-node change is needed (its 0x23
+			// handler is a local-only, one-shot 0xC8 -> X command).
+			val x = job.sweepX
+			dongle.write(RebocapMessages.nodeIdSigned(job.oldId, job.newId, job.chipId, x, nextMsg()))
+			job.sweepX = x + 1
+			job.lastMessage = "CHECK-2 sweep byte $x/255"
+			job.nextSendAt = now + 25L
+		} else if (job.phase == 1) {
+			if (now >= job.finishAt) finishNodeIdJob(job, false, -1)
+		}
+	}
+
+	private fun finishNodeIdJob(job: NodeIdJob, ok: Boolean, sweepX: Int) {
+		synchronized(nodeIdLock) {
+			if (nodeIdJob !== job) return
+			nodeIdJob = null
+			job.phase = 2
+			val msg = if (ok) {
+				"node ID changed: ${job.oldId} -> ${job.newId} (CHECK-2 byte $sweepX accepted)"
+			} else {
+				"no confirmation after 256 CHECK-2 candidates; tracker ID unchanged (tracker verify may not be plain chip-ID equality)"
+			}
+			nodeIdResult = NodeIdResult(job.oldId, job.newId, ok, msg, sweepX)
+			LogManager.info("[Rebocap] Node ID change ${if (ok) "confirmed" else "failed"}: $msg")
+		}
+		if (ok) {
+			// Move the node state / tracker / LED config from oldId to newId.
+			val oldSt = nodes.remove(job.oldId)
+			if (oldSt != null) {
+				oldSt.node = job.newId
+				oldSt.chipPad = job.chipId.copyOf()
+				oldSt.device?.let { dev ->
+					dev.nodeNumber = job.newId
+					dev.hardwareIdentifier = "rebocap:%02X".format(job.newId)
+				}
+				nodes[job.newId] = oldSt
+			}
+			rgbByNode.remove(job.oldId)?.let { rgbByNode.putIfAbsent(job.newId, it) }
+			rgbSent.remove(job.oldId)
+			identifyUntil.remove(job.oldId)
+			saveRgbConfig() // keep rebocap-rgb.txt in sync with the new node number
+		}
+	}
+
+	/** Called when a 0x09/0x19 chip-id frame arrives: detects the new node ID during a sweep. */
+	private fun handleNodeIdFrame(node: Int, pad: ByteArray) {
+		val job = synchronized(nodeIdLock) { nodeIdJob } ?: return
+		if (job.phase != 1) return
+		if (node != job.newId || !pad.contentEquals(job.chipId)) return
+		val acceptedX = (job.sweepX - 1).coerceAtLeast(0)
+		finishNodeIdJob(job, true, acceptedX)
+	}
+
+	// Optional per-tracker LED colours, read from %APPDATA%/dev.slimevr.SlimeVR/rebocap-rgb.txt
+	// (lines: <node>=<R>,<G>,<B>, e.g. "0=0,40,0").  Sent to the trackers with 0x41 set_rgb.
+	private val rgbByNode = ConcurrentHashMap<Int, IntArray>()
+	private val rgbSent = ConcurrentHashMap<Int, String>()
+	private var lastRgbCheck = 0L
+	private var lastRgbMtime = -1L
+	// Identify mode: temporarily blink a node's LED red/blue (does not change the saved colour).
+	private val identifyUntil = ConcurrentHashMap<Int, Long>()
+
+	// Optional raw-frame dump for diagnostics: POST /rebocap/dump?seconds=15
+	@Volatile
+	private var dumpUntil = 0L
+	private var dumpWriter: java.io.BufferedWriter? = null
+
+	override fun run() {
+		startHttpApi()
+		var loggedMissing = false
+		while (!isInterrupted) {
+			val dongle = RebocapDongle()
+			if (!dongle.open()) {
+				if (!loggedMissing) {
+					LogManager.info("[Rebocap] Dongle not found (VID_248A:PID_8002); will keep looking")
+					loggedMissing = true
+				}
+				try {
+					sleep(2000)
+				} catch (e: InterruptedException) {
+					break
+				}
+				continue
+			}
+			loggedMissing = false
+			LogManager.info("[Rebocap] Dongle connected; starting tracker stream")
+			rx.reset()
+			rgbSent.clear()
+			var lastWake = 0L
+			try {
+				lastWake = sendWake(dongle)
+				while (!isInterrupted) {
+					val now = System.currentTimeMillis()
+					if (now - lastWake >= WAKE_INTERVAL_MS) {
+						lastWake = sendWake(dongle)
+					}
+					for (st in nodes.values) {
+						if (st.lastSeen > 0 && now - st.lastSeen > SILENT_MS && now - st.lastActivate > ACTIVATE_INTERVAL_MS) {
+							// Tracker went quiet (sleep); try to wake just that node.
+							dongle.write(hostFrame(0x20, st.node, nextMsg(), ByteArray(0), workBit = true))
+							st.lastActivate = now
+						}
+					}
+					if (now - lastRgbCheck >= 1500) {
+						lastRgbCheck = now
+						reloadRgbConfig()
+					}
+					val rgbNodes = HashSet<Int>(rgbByNode.keys)
+					rgbNodes.addAll(identifyUntil.keys)
+					for (node in rgbNodes) {
+						val st = nodes[node]
+						if (st == null || st.lastSeen <= 0) continue
+						val until = identifyUntil[node] ?: 0L
+						val identifying = until > now
+						val color: IntArray?
+						if (identifying) {
+							// Fast red/blue alternation (~4 Hz) so the tracker is easy to spot.
+							color = if (((now / 120L) and 1L) == 0L) intArrayOf(255, 0, 0) else intArrayOf(0, 0, 255)
+						} else {
+							if (until != 0L) identifyUntil.remove(node)
+							color = rgbByNode[node]
+						}
+						if (color == null) continue
+						val sig = "${color[0]},${color[1]},${color[2]}"
+						if (rgbSent[node] != sig) {
+							sendRgb(dongle, node, color, quiet = identifying)
+							rgbSent[node] = sig
+						}
+					}
+					// Calibration state machine (starts/ends tasks and emits host frames).
+					for (fr in calibrator.tick(now)) {
+						try {
+							dongle.write(fr)
+						} catch (e: IOException) {
+							LogManager.warning("[Rebocap] Failed to write calibration frame: ${e.message}")
+						}
+					}
+					while (true) {
+						val fr = outbound.poll() ?: break
+						try {
+							dongle.write(fr)
+						} catch (e: IOException) {
+							LogManager.warning("[Rebocap] Failed to write command frame: ${e.message}")
+						}
+					}
+					try {
+						processNodeIdJob(dongle, now)
+					} catch (e: IOException) {
+						LogManager.warning("[Rebocap] Failed to write node-ID frame: ${e.message}")
+					}
+					val chunk = dongle.read(50)
+					if (chunk != null) {
+						for (frame in extractFrames(chunk)) {
+							recordDump(frame, now)
+							processFrame(frame, now)
+						}
+					}
+				}
+			} catch (e: IOException) {
+				LogManager.info("[Rebocap] Dongle disconnected or read failed: ${e.message}")
+			} catch (e: Throwable) {
+				LogManager.severe("[Rebocap] Unexpected error: ${e.message}", e)
+			} finally {
+				dongle.close()
+			}
+			try {
+				sleep(1500)
+			} catch (e: InterruptedException) {
+				break
+			}
+		}
+	}
+
+	private fun sendWake(dongle: RebocapDongle): Long {
+		// payload: 00 00 b4 00 + zeros (same as the Rebocap app wake_up frame)
+		val payload = byteArrayOf(0, 0, 0xB4.toByte(), 0)
+		dongle.write(hostFrame(0x27, 0xC8, nextMsg(), payload, workBit = false))
+		return System.currentTimeMillis()
+	}
+
+	@Synchronized
+	private fun nextMsg(): Int {
+		msgNum = (msgNum + 1) and 0x7FFF
+		return msgNum
+	}
+
+	/**
+	 * Tiny local HTTP control API used by the SlimeVR GUI's tracker settings page:
+	 *   GET  /rebocap/rgb                 -> {"0":[r,g,b], ...}
+	 *   POST /rebocap/rgb?node=N&r=R&g=G&b=B  -> sets that tracker's LED colour
+	 * Bound to 127.0.0.1 only.
+	 */
+	private fun startHttpApi() {
+		try {
+			val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 21111), 0)
+			server.createContext("/rebocap/rgb") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					ex.responseHeaders.add("Access-Control-Allow-Headers", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					val method = ex.requestMethod.uppercase()
+					var body = ""
+					var status = 200
+					if (method == "OPTIONS") {
+						status = 204
+					} else if (method == "GET") {
+						body = rgbByNode.entries.sortedBy { it.key }
+							.joinToString(",", "{", "}") { (n, c) -> "\"$n\":[${c[0]},${c[1]},${c[2]}]" }
+					} else if (method == "POST") {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val node = q["node"]?.toIntOrNull()
+						val r = q["r"]?.toIntOrNull()
+						val g = q["g"]?.toIntOrNull()
+						val b = q["b"]?.toIntOrNull()
+						if (node == null || node !in 0..14 || r == null || g == null || b == null ||
+							r !in 0..255 || g !in 0..255 || b !in 0..255
+						) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"bad parameters\"}"
+						} else {
+							rgbByNode[node] = intArrayOf(r, g, b)
+							saveRgbConfig()
+							body = "{\"ok\":true}"
+						}
+					} else {
+						status = 405
+						body = "{\"ok\":false}"
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] HTTP API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/dump") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val seconds = (q["seconds"]?.toIntOrNull() ?: 15).coerceIn(1, 120)
+						val file = java.io.File(System.getProperty("java.io.tmpdir"), "rebocap_dump.txt")
+						dumpWriter?.let {
+							try {
+								it.close()
+							} catch (_: Exception) {
+							}
+						}
+						dumpWriter = java.io.BufferedWriter(java.io.FileWriter(file, false))
+						dumpUntil = System.currentTimeMillis() + seconds * 1000L
+						LogManager.info("[Rebocap] Dumping raw frames for ${seconds}s to ${file.absolutePath}")
+						val escapedPath = file.absolutePath.replace("\\", "\\\\")
+						body = "{\"ok\":true,\"seconds\":$seconds,\"path\":\"$escapedPath\"}"
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(200, bytes.size.toLong())
+					ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Dump API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/status") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					val sb = StringBuilder("{")
+					var first = true
+					for ((n, st) in nodes.entries.sortedBy { it.key }) {
+						val tr = st.tracker ?: continue
+						if (!first) sb.append(",")
+						first = false
+						sb.append("\"$n\":{")
+						val m = st.magUT
+						if (m != null) {
+							val mag = kotlin.math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+							sb.append("\"magUT\":[")
+								.append(fmt("%.2f", m[0])).append(",")
+								.append(fmt("%.2f", m[1])).append(",")
+								.append(fmt("%.2f", m[2])).append("],")
+							sb.append("\"magMagnitudeUT\":").append(fmt("%.2f", mag)).append(",")
+						}
+						st.batteryPct?.let { sb.append("\"batteryPct\":").append(fmt("%.1f", it)).append(",") }
+						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
+						st.fw?.let { sb.append("\"firmware\":").append(it).append(",") }
+						st.chipPad?.let { pad ->
+							sb.append("\"chipId\":\"").append(pad.joinToString("") { "%02x".format(it.toInt() and 0xFF) }).append("\",")
+						}
+						sb.append("\"linAccelG\":").append(fmt("%.3f", st.linAccelG)).append(",")
+						sb.append("\"peakAccelG\":").append(fmt("%.3f", st.peakAccelG)).append(",")
+						sb.append("\"connected\":").append(tr.status == TrackerStatus.OK)
+						sb.append("}")
+					}
+					sb.append("}")
+					val bytes = sb.toString().toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(200, bytes.size.toLong())
+					ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Status API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/calibration") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					val bytes = calibrator.statusJson().toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(200, bytes.size.toLong())
+					ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Calibration status API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/calibrate") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Access-Control-Allow-Headers", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val type = q["type"] ?: "gyro"
+						val node = q["node"]?.toIntOrNull() ?: -1
+						val defaultSecs = if (type.equals("mag", true)) 20 else 5
+						val seconds = q["seconds"]?.toIntOrNull() ?: defaultSecs
+						val err = calibrator.request(type, node, seconds)
+						if (err == null) {
+							body = "{\"ok\":true}"
+						} else {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"${err.replace("\"", "'")}\"}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Calibrate API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			// AHRS mode / anti-magnetic controls.
+			//   POST /rebocap/ahrs?node=N&mode=0..4   (merge mode: 0 9-axis, 1 6-axis, 2 3-axis, 3 6-axis new, 4 9-axis new)
+			//   POST /rebocap/ahrs?node=N&legacy=0|1  (use_legacy_ahrs selector: 0 or 10 on the wire)
+			//   POST /rebocap/antimag?node=N&value=1..40 (anti-magnetic strength; resends MAG_OFFSET with
+			//        the node's current mag calibration and mag_reject = 41 - value, like the app)
+			server.createContext("/rebocap/ahrs") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val node = q["node"]?.toIntOrNull()
+						val mode = q["mode"]?.toIntOrNull()
+						val legacy = q["legacy"]?.let { it == "1" || it.equals("true", true) }
+						if (node == null || node !in 0..14 || (mode == null && legacy == null)) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 and mode 0..4 or legacy 0|1\"}"
+						} else if (mode != null && mode !in 0..4) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"mode must be 0..4\"}"
+						} else {
+							if (mode != null) {
+								outbound.add(
+									RebocapMessages.syncData(
+										RebocapMessages.CMD_MERGE_MODE, node, nextMsg(),
+										floatArrayOf(0f, 0f, 0f), 1.0f, mode, 0,
+									),
+								)
+								LogManager.info("[Rebocap] Node $node AHRS merge mode -> $mode")
+							}
+							if (legacy != null) {
+								outbound.add(RebocapMessages.syncAhrsMode(node, nextMsg(), if (legacy) 10 else 0))
+								LogManager.info("[Rebocap] Node $node use_legacy_ahrs -> $legacy")
+							}
+							body = "{\"ok\":true}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] AHRS API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/antimag") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val node = q["node"]?.toIntOrNull()
+						val value = q["value"]?.toIntOrNull()
+						val cal = if (node != null) calibrator.magCal(node) else null
+						if (node == null || node !in 0..14 || value == null || value !in 1..40) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14 and value 1..40\"}"
+						} else if (cal == null) {
+							status = 409
+							body = "{\"ok\":false,\"error\":\"no magnetometer calibration known for node $node; run magnetometer calibration first\"}"
+						} else {
+							// Same frame as the app: MAG_OFFSET with current offsets/scale and mag_reject = 41 - value.
+							outbound.add(
+								RebocapMessages.syncData(
+									RebocapMessages.CMD_MAG_OFFSET, node, nextMsg(),
+									f3 = cal.first, scale = cal.second, mergeMode = 0, magReject = 41 - value,
+								),
+							)
+							LogManager.info("[Rebocap] Node $node anti-magnetic value -> $value (wire ${41 - value})")
+							body = "{\"ok\":true,\"wireValue\":${41 - value}}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Anti-mag API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			// Node-ID change over the air (authenticated 0x23 write + dongle host-node dance).
+			//   GET  /rebocap/nodeid                       -> {"busy":..,"phase":..,"message":..,"result":..}
+			//   POST /rebocap/nodeid?node=OLD&new=NEW      -> starts the change (persists on tracker + dongle!)
+			server.createContext("/rebocap/nodeid") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					ex.responseHeaders.add("Access-Control-Allow-Headers", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					val method = ex.requestMethod.uppercase()
+					if (method == "OPTIONS") {
+						status = 204
+					} else if (method == "GET") {
+						body = nodeIdStatusJson()
+					} else if (method == "POST") {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val oldId = q["node"]?.toIntOrNull()
+						val newId = q["new"]?.toIntOrNull()
+						if (oldId == null || newId == null) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node (current id) and new (new id)\"}"
+						} else {
+							val err = requestNodeIdChange(oldId, newId)
+							if (err == null) {
+								body = "{\"ok\":true}"
+							} else {
+								status = 400
+								body = "{\"ok\":false,\"error\":\"${err.replace("\"", "'")}\"}"
+							}
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Node-ID API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/identify") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Access-Control-Allow-Methods", "POST, OPTIONS")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					var body = "{\"ok\":false}"
+					var status = 200
+					if (ex.requestMethod.equals("OPTIONS", true)) {
+						status = 204
+					} else if (ex.requestMethod.equals("POST", true)) {
+						val q = parseQuery(ex.requestURI.rawQuery)
+						val node = q["node"]?.toIntOrNull()
+						val seconds = (q["seconds"]?.toIntOrNull() ?: 8).coerceIn(1, 60)
+						if (node == null || node !in 0..14) {
+							status = 400
+							body = "{\"ok\":false,\"error\":\"need node 0..14\"}"
+						} else {
+							identifyUntil[node] = System.currentTimeMillis() + seconds * 1000L
+							LogManager.info("[Rebocap] Identify node $node: blinking red/blue for ${seconds}s")
+							body = "{\"ok\":true,\"seconds\":$seconds}"
+						}
+					} else {
+						status = 405
+					}
+					val bytes = body.toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())
+					if (status != 204) ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Identify API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.executor = null
+			server.start()
+			LogManager.info("[Rebocap] Control API listening on http://127.0.0.1:21111/rebocap/rgb")
+		} catch (e: Exception) {
+			LogManager.warning("[Rebocap] Could not start control API on port 21111: ${e.message}")
+		}
+	}
+
+	private fun fmt(pattern: String, value: Number): String =
+		String.format(java.util.Locale.US, pattern, value.toDouble())
+
+	private fun parseQuery(query: String?): Map<String, String> {
+		if (query.isNullOrEmpty()) return emptyMap()
+		val out = HashMap<String, String>()
+		for (part in query.split('&')) {
+			val i = part.indexOf('=')
+			if (i <= 0) continue
+			out[java.net.URLDecoder.decode(part.substring(0, i), "UTF-8")] =
+				java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8")
+		}
+		return out
+	}
+
+	private fun saveRgbConfig() {
+		val file = rgbConfigFile() ?: return
+		try {
+			val sb = StringBuilder()
+			sb.append("# Rebocap tracker LED colours (native SlimeVR integration)\n")
+			sb.append("# Format: <rebocap node>=<R>,<G>,<B>  (0-255), reloaded automatically while SlimeVR runs.\n")
+			for ((n, c) in rgbByNode.entries.sortedBy { it.key }) sb.append("$n=${c[0]},${c[1]},${c[2]}\n")
+			file.writeText(sb.toString())
+			// We just wrote the file ourselves; avoid an unnecessary reload log ping-pong.
+			lastRgbMtime = file.lastModified()
+		} catch (e: Exception) {
+			LogManager.warning("[Rebocap] Could not save rebocap-rgb.txt: ${e.message}")
+		}
+	}
+
+	private fun rgbConfigFile(): java.io.File? {
+		val appData = System.getenv("APPDATA") ?: return null
+		return java.io.File(appData, "dev.slimevr.SlimeVR\\rebocap-rgb.txt")
+	}
+
+	private fun reloadRgbConfig() {
+		val file = rgbConfigFile() ?: return
+		if (!file.isFile) return
+		val mtime = file.lastModified()
+		if (mtime == lastRgbMtime) return
+		lastRgbMtime = mtime
+		val parsed = HashMap<Int, IntArray>()
+		try {
+			for (raw in file.readLines()) {
+				val line = raw.substringBefore('#').trim()
+				if (line.isEmpty()) continue
+				val eq = line.indexOf('=')
+				if (eq <= 0) continue
+				val node = line.substring(0, eq).trim().toIntOrNull() ?: continue
+				val parts = line.substring(eq + 1).split(',').map { it.trim().toIntOrNull() ?: -1 }
+				if (node in 0..14 && parts.size >= 3 && parts.take(3).all { it in 0..255 }) {
+					parsed[node] = intArrayOf(parts[0], parts[1], parts[2])
+				}
+			}
+		} catch (e: Exception) {
+			LogManager.warning("[Rebocap] Failed to read rebocap-rgb.txt: ${e.message}")
+			return
+		}
+		rgbByNode.clear()
+		rgbByNode.putAll(parsed)
+		if (parsed.isNotEmpty()) {
+			LogManager.info("[Rebocap] LED colours loaded for nodes ${parsed.keys.sorted()}")
+		}
+	}
+
+	private fun recordDump(frame: ByteArray, now: Long) {
+		val w = dumpWriter ?: return
+		if (now > dumpUntil) {
+			try {
+				w.close()
+			} catch (_: Exception) {
+			}
+			dumpWriter = null
+			LogManager.info("[Rebocap] Raw frame dump finished")
+			return
+		}
+		try {
+			w.write(now.toString())
+			w.write(" ")
+			w.write(frame.joinToString("") { "%02x".format(it.toInt() and 0xFF) })
+			w.newLine()
+		} catch (e: Exception) {
+			LogManager.warning("[Rebocap] Dump write failed: ${e.message}")
+			try {
+				w.close()
+			} catch (_: Exception) {
+			}
+			dumpWriter = null
+		}
+	}
+
+	private fun sendRgb(dongle: RebocapDongle, node: Int, color: IntArray, quiet: Boolean = false) {
+		// 0x41 set_rgb: colour at frame bytes 31,32,33 (payload offsets 19,20,21).
+		val payload = ByteArray(22)
+		payload[19] = color[0].toByte()
+		payload[20] = color[1].toByte()
+		payload[21] = color[2].toByte()
+		dongle.write(hostFrame(0x41, node, nextMsg(), payload, workBit = true))
+		if (!quiet) LogManager.info("[Rebocap] Set node $node RGB to ${color[0]},${color[1]},${color[2]}")
+	}
+
+	private fun hostFrame(cmd: Int, target: Int, msg: Int, payload: ByteArray, workBit: Boolean): ByteArray {
+		val f = ByteArray(36)
+		f[0] = 0xEA.toByte()
+		f[1] = 0xEA.toByte()
+		f[2] = cmd.toByte()
+		f[3] = 0
+		f[4] = 0xC8.toByte()
+		f[5] = target.toByte()
+		val mn = (if (workBit) 0x8000 else 0) or (msg and 0x7FFF)
+		f[6] = (mn and 0xFF).toByte()
+		f[7] = ((mn shr 8) and 0xFF).toByte()
+		System.arraycopy(payload, 0, f, 12, minOf(payload.size, 22))
+		f[34] = 0xAF.toByte()
+		f[35] = 0xAF.toByte()
+		return f
+	}
+
+	private fun extractFrames(chunk: ByteArray): List<ByteArray> {
+		rx.write(chunk)
+		val all = rx.toByteArray()
+		val out = ArrayList<ByteArray>()
+		var pos = 0
+		while (true) {
+			var s = -1
+			var i = pos
+			while (i < all.size - 1) {
+				if (all[i] == 0xAE.toByte() && all[i + 1] == 0xAE.toByte()) {
+					s = i
+					break
+				}
+				i++
+			}
+			if (s < 0) {
+				pos = maxOf(pos, all.size - 1)
+				break
+			}
+			if (all.size - s < 36) {
+				pos = s
+				break
+			}
+			if (all[s + 34] == 0xFA.toByte() && all[s + 35] == 0xFA.toByte()) {
+				out.add(all.copyOfRange(s, s + 36))
+				pos = s + 36
+			} else {
+				pos = s + 1
+			}
+		}
+		rx.reset()
+		if (pos < all.size) rx.write(all, pos, all.size - pos)
+		return out
+	}
+
+	private fun processFrame(frame: ByteArray, now: Long) {
+		val type = frame[2].toInt() and 0xFF
+		val node = frame[4].toInt() and 0xFF
+		if (node > 14) return
+		val nibble = type and 0x0F
+
+		// Types with low nibble 9: 0x09/0x19 (chip id + gyro + RSSI) and
+		// 0xE9/0xF9 (status: battery + firmware version).
+		if (nibble == 9) {
+			val high = type and 0xE0
+			val pad: ByteArray? = if (high != 0xE0) frame.copyOfRange(13, 29) else null
+			// Detect a tracker showing up under a new node ID during a node-ID change sweep;
+			// this also migrates its NodeState from the old ID to the new one.
+			if (pad != null) handleNodeIdFrame(node, pad)
+			val st = nodes.computeIfAbsent(node) { NodeState(it) }
+			if (pad != null) {
+				// 0x09 / 0x19: body[0x0b..0x1a] (frame[13..28]) is the 16-byte chip id,
+				// which is also the XOR whitening pad for this node's 0x18 frames.
+				st.chipPad = pad
+				// body[4..6] (frame[6..8]) = raw gyro X,Y,Z as signed int8 (for gyro bias calibration).
+				calibrator.onGyro(node, frame[6].toInt(), frame[7].toInt(), frame[8].toInt())
+			}
+			// body[8] (frame[10]) is the signed RSSI indicator; native computes
+			// EWMA(0.7/0.3) of (value - 110) in dBm.
+			val rssiRaw = frame[10].toInt()
+			st.rssiEwma = 0.7f * st.rssiEwma + 0.3f * (rssiRaw - 110f)
+			val rssiDbm = Math.round(st.rssiEwma)
+			if (st.rssi != rssiDbm) {
+				st.rssi = rssiDbm
+				st.tracker?.signalStrength = rssiDbm
+			}
+			if (high == 0xE0) {
+				// Status frame: body[0x17..0x18] (frame[25..26]) = tracker firmware version.
+				val ver = (frame[25].toInt() and 0xFF) or ((frame[26].toInt() and 0xFF) shl 8)
+				if (ver in 1..250 && st.fw != ver) {
+					st.fw = ver
+					st.device?.firmwareVersion = "rebocap-dongle-t$ver"
+					LogManager.info("[Rebocap] Node $node firmware version $ver")
+				}
+				// body[0x15..0x16] (frame[23..24]) = signed 13-bit battery value, x0.05 = percent.
+				val raw = i16(frame, 23)
+				val vb = (raw shl 19) shr 19
+				val pct = (vb * 0.05f).coerceIn(0f, 100f)
+				st.batteryPct = pct
+				st.tracker?.batteryLevel = pct
+			}
+			return
+		}
+
+		// Types with low nibble 8 (0x18 live IMU; 0x08/0x28/0x38 variants).
+		if (nibble != 8) return
+
+		val st = nodes.computeIfAbsent(node) { NodeState(it) }
+		val pad = st.chipPad ?: return // like native: wait for the node's chip id first
+
+		// Un-whiten body[0x06..0x1d] using the chip-id pad and the u16 key at body[0x1e..0x1f].
+		val b = frame.copyOf()
+		val k0 = b[32].toInt()
+		val k1 = b[33].toInt()
+		for (i in 0 until 16) {
+			val k = if ((i and 1) == 0) k0 else k1
+			b[8 + i] = (b[8 + i].toInt() xor (pad[i].toInt() and 0xFF) xor (k and 0xFF)).toByte()
+		}
+		for (i in 0 until 8) {
+			val k = if ((i and 1) == 0) k0 else k1
+			b[24 + i] = (b[24 + i].toInt() xor (pad[i].toInt() and 0xFF) xor (k and 0xFF)).toByte()
+		}
+
+		val w = i16(b, 8)
+		val x = i16(b, 10)
+		val y = i16(b, 12)
+		val z = i16(b, 14)
+		val mx = i16(b, 22)
+		val my = i16(b, 24)
+		val mz = i16(b, 26)
+
+		// Native validation: |q| / 30000 must be within [0.99, 1.01], else drop the frame.
+		val norm = kotlin.math.sqrt((w * w + x * x + y * y + z * z).toDouble()) / 30000.0
+		if (norm < 0.99 || norm > 1.01) return
+
+		val tracker = st.tracker ?: createTracker(st) ?: return
+		st.lastSeen = now
+
+		// Magnetometer raw counts -> microtesla (and mGauss for SlimeVR's vector).
+		// Native scaling is raw * 0.0015 gauss = raw * 0.15 uT per count.
+		val ux = mx * MAG_UT_SCALE
+		val uy = my * MAG_UT_SCALE
+		val uz = mz * MAG_UT_SCALE
+		st.magUT = floatArrayOf(ux, uy, uz)
+		tracker.setMagVector(Vector3(ux * 10f, uy * 10f, uz * 10f)) // 1 uT = 0.1 mGauss
+		calibrator.onMag(node, mx.toDouble(), my.toDouble(), mz.toDouble())
+
+		// Clean onboard quaternion (body -> earth, Z-up, scale 30000).
+		var q = Quart(w / 30000.0, x / 30000.0, y / 30000.0, z / 30000.0)
+		val prev = st.lastQ
+		if (prev != null && (q.w * prev.w + q.x * prev.x + q.y * prev.y + q.z * prev.z) < 0.0) {
+			q = -q // hemisphere continuity (q and -q are the same rotation)
+		}
+		st.lastQ = q
+		val out = rebocapToSlimeVR(q)
+		if (tracker.status == TrackerStatus.TIMED_OUT || tracker.status == TrackerStatus.DISCONNECTED) {
+			tracker.status = TrackerStatus.OK
+		}
+		val rot = Quaternion(out.w.toFloat(), out.x.toFloat(), out.y.toFloat(), out.z.toFloat())
+		tracker.setRotation(rot)
+		// Raw accelerometer (body frame, remapped (y, x, -z) like the Rebocap native code),
+		// converted to g (native scale 0.00024414435 g/LSB).  Remove gravity in the body
+		// frame so SlimeVR's tap detection (TapDetectionManager) sees linear acceleration.
+		val accelScale = 0.00024414435f
+		val axB = i16(b, 18) * accelScale // raw accel Y
+		val ayB = i16(b, 16) * accelScale // raw accel X
+		val azB = -i16(b, 20) * accelScale // -raw accel Z
+		val upBody = rot.inv().sandwich(Vector3(0f, 1f, 0f))
+		val linX = axB - upBody.x
+		val linY = ayB - upBody.y
+		val linZ = azB - upBody.z
+		tracker.setAcceleration(Vector3(linX, linY, linZ))
+		val linG = kotlin.math.sqrt(linX * linX + linY * linY + linZ * linZ)
+		st.linAccelG = linG
+		// Diagnostic: keep a short-lived peak and log noticeable impacts (tap debugging).
+		if (now - st.peakAccelAt > 600L) {
+			st.peakAccelG = 0f
+			st.peakAccelAt = now
+		}
+		if (linG > st.peakAccelG) st.peakAccelG = linG
+		if (linG > 1.2f && now - st.lastAccelLog > 250L) {
+			st.lastAccelLog = now
+			LogManager.info("[Rebocap] Node $node accel spike %.2f g".format(java.util.Locale.US, linG))
+		}
+		tracker.dataTick()
+	}
+
+	private fun createTracker(st: NodeState): Tracker? {
+		val device = RebocapDevice(st.node)
+		st.fw?.let { device.firmwareVersion = "rebocap-dongle-t$it" }
+		VRServer.instance.deviceManager.addDevice(device)
+		val position = POSITION_BY_NODE[st.node]
+		val label = POSITION_LABEL[st.node] ?: "Node ${st.node}"
+		val tracker = Tracker(
+			device,
+			VRServer.getNextLocalTrackerId(),
+			"rebocap:${device.hardwareIdentifier}/0",
+			"Rebocap $label",
+			position,
+			trackerNum = 0,
+			hasRotation = true,
+			hasAcceleration = true,
+			userEditable = true,
+			imuType = IMUType.UNKNOWN,
+			allowFiltering = true,
+			allowReset = true,
+			allowMounting = true,
+			usesTimeout = true,
+			magStatus = MagnetometerStatus.ENABLED,
+			trackerDataType = TrackerDataType.ROTATION,
+		)
+		// Rebocap's ±8 g accelerometer gives tap spikes of ~1.5-2.5 g (vs 6 g delta
+		// expected by SlimeVR's TapDetection); boost acceleration for tap detection only.
+		// Also allow a slightly longer gap between taps (0.54 s per tap instead of 0.3 s).
+		tracker.tapAccelGain = 4f
+		tracker.tapWindowScale = 1.8f
+		device.trackers[0] = tracker
+		st.device = device
+		st.tracker = tracker
+		st.batteryPct?.let { tracker.batteryLevel = it }
+		st.rssi?.let { tracker.signalStrength = it }
+		trackersConsumer.accept(tracker)
+		tracker.status = TrackerStatus.OK
+		LogManager.info("[Rebocap] Added tracker node ${st.node} -> ${position?.name ?: "unassigned"} (fw ${st.fw ?: "?"})")
+		return tracker
+	}
+
+	private fun i16(b: ByteArray, off: Int): Int {
+		val lo = b[off].toInt() and 0xFF
+		val hi = b[off + 1].toInt()
+		return (hi shl 8) or lo
+	}
+
+	companion object {
+		private const val WAKE_INTERVAL_MS = 15_000L
+		private const val SILENT_MS = 2_500L
+		private const val ACTIVATE_INTERVAL_MS = 1_500L
+
+		// Raw magnetometer counts -> microtesla: native scale is raw * 0.0015 gauss,
+		// and 1 gauss = 100 uT, so 0.15 uT per count.
+		private const val MAG_UT_SCALE = 0.15f
+
+		private val POSITION_BY_NODE: Map<Int, TrackerPosition> = mapOf(
+			0 to TrackerPosition.WAIST,
+			1 to TrackerPosition.LEFT_UPPER_LEG,
+			2 to TrackerPosition.RIGHT_UPPER_LEG,
+			3 to TrackerPosition.LEFT_LOWER_LEG,
+			4 to TrackerPosition.RIGHT_LOWER_LEG,
+			5 to TrackerPosition.LEFT_FOOT,
+			6 to TrackerPosition.RIGHT_FOOT,
+			7 to TrackerPosition.CHEST,
+			8 to TrackerPosition.HEAD,
+			9 to TrackerPosition.LEFT_UPPER_ARM,
+			10 to TrackerPosition.RIGHT_UPPER_ARM,
+			11 to TrackerPosition.LEFT_LOWER_ARM,
+			12 to TrackerPosition.RIGHT_LOWER_ARM,
+			13 to TrackerPosition.LEFT_HAND,
+			14 to TrackerPosition.RIGHT_HAND,
+		)
+
+		private val POSITION_LABEL: Map<Int, String> = mapOf(
+			0 to "Waist",
+			1 to "Left Upper Leg",
+			2 to "Right Upper Leg",
+			3 to "Left Lower Leg",
+			4 to "Right Lower Leg",
+			5 to "Left Foot",
+			6 to "Right Foot",
+			7 to "Chest",
+			8 to "Head",
+			9 to "Left Upper Arm",
+			10 to "Right Upper Arm",
+			11 to "Left Lower Arm",
+			12 to "Right Lower Arm",
+			13 to "Left Hand",
+			14 to "Right Hand",
+		)
+	}
+}

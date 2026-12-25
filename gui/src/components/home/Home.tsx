@@ -16,6 +16,7 @@ import { Checklist } from '@/components/commons/icon/ChecklistIcon';
 import { useState } from 'react';
 import { HomeSettingsModal } from './HomeSettingsModal';
 import { LayoutIcon } from '@/components/commons/icon/LayoutIcon';
+import { RebocapCalibrationPanel } from './RebocapCalibrationPanel';
 
 export function Home() {
   const { l10n } = useLocalization();
@@ -33,6 +34,12 @@ export function Home() {
 
   const settingsOpenState = useState(false);
   const [, setSettingsOpen] = settingsOpenState;
+
+  const hasRebocap = [...trackers, ...unassignedTrackers].some(({ device }) => {
+    const hwId = (device as { hardwareInfo?: { hardwareIdentifier?: string } })
+      ?.hardwareInfo?.hardwareIdentifier;
+    return typeof hwId === 'string' && hwId.startsWith('rebocap:');
+  });
 
   return (
     <div className="relative h-full">
@@ -146,6 +153,8 @@ export function Home() {
             )}
           </>
         )}
+
+        {hasRebocap && <RebocapCalibrationPanel />}
       </div>
     </div>
   );
