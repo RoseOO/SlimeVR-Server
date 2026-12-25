@@ -203,6 +203,13 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					dev.nodeNumber = job.newId
 					dev.hardwareIdentifier = "rebocap:%02X".format(job.newId)
 				}
+				// Rename to the standard Rebocap name/body part for the new node ID.
+				oldSt.tracker?.let { tr ->
+					val label = POSITION_LABEL[job.newId] ?: "Node ${job.newId}"
+					tr.displayName = "Rebocap $label"
+					POSITION_BY_NODE[job.newId]?.let { tr.trackerPosition = it }
+					LogManager.info("[Rebocap] Renamed node ${job.newId} tracker to '${tr.displayName}'")
+				}
 				nodes[job.newId] = oldSt
 			}
 			rgbByNode.remove(job.oldId)?.let { rgbByNode.putIfAbsent(job.newId, it) }

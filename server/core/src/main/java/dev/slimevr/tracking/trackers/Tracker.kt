@@ -37,7 +37,7 @@ class Tracker @JvmOverloads constructor(
 	/**
 	 * default display GUI name
 	 */
-	val displayName: String = "Tracker #$id",
+	var displayName: String = "Tracker #$id",
 	trackerPosition: TrackerPosition?,
 	/**
 	 * It's like the ID, but it should be local to the device if it has one
