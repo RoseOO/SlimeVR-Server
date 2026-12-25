@@ -21,7 +21,7 @@ This fork of [SlimeVR-Server](https://github.com/SlimeVR/SlimeVR-Server) adds na
   - AHRS mode / anti-magnetic strength HTTP endpoints (see below)
 - **Home-screen "Rebocap calibration (all trackers)" panel**: runs gyro or magnetometer calibration on all connected Rebocap trackers at once.
 - **Tap gestures**: SlimeVR's accelerometer-based tap resets work with Rebocap trackers (defaults: 2 taps on chest = yaw reset, 3 taps on left upper leg = full reset, 3 taps on right upper leg = mounting reset; see SlimeVR tap settings). `TapDetection` also logs detected taps to the server log.
-- **Node-ID change** (advanced/experimental): UI + API to change a tracker's node ID over RF using the authenticated `0x23` command (`body[3]=old_id`, `body[16..31]=chip_id`, sweeping `body[9]` for the CHECK-2 byte). **Not yet confirmed on hardware**: a full sweep did not change node 7 in testing; the verify callee is outside the decrypted firmware, so the signature may not be plain chip-ID equality. See the RE repo's `decomp_nodeid_auth_debug.md`.
+- **Node-ID change** (advanced/experimental): UI + API to change a tracker's node ID over RF using the authenticated `0x23` command (`body[3]=old_id`, `body[16..31]=chip_id`, sweeping `body[9]` for the CHECK-2 byte). **Not yet confirmed on hardware**: a full sweep (both direct and with an earlier dongle prep step) did not change node 7 in testing; the verify callee is outside the decrypted firmware, so the signature may not be plain chip-ID equality. See the RE repo's `decomp_nodeid_auth_debug.md`.
 
 ## Local control API (127.0.0.1:21111)
 
