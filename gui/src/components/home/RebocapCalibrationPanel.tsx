@@ -83,6 +83,14 @@ export function RebocapCalibrationPanel() {
     ) {
       return;
     }
+    if (
+      action === 'restart' &&
+      !window.confirm(
+        'Restart ALL Rebocap trackers?\n\nOn firmware v19 the restart command can halt trackers like a power-off; a physical button press may be required.'
+      )
+    ) {
+      return;
+    }
     setMsg(
       action === 'off'
         ? 'Sending power off to all trackers...'

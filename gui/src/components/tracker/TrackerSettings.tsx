@@ -371,6 +371,14 @@ export function TrackerSettingsPage() {
     ) {
       return;
     }
+    if (
+      action === 'restart' &&
+      !window.confirm(
+        'Restart this tracker?\n\nOn firmware v19 the restart command can halt the tracker like a power-off; a physical button press may be required.'
+      )
+    ) {
+      return;
+    }
     postRebocap(`/rebocap/power?node=${rebocapNode}&action=${action}`);
   };
 
