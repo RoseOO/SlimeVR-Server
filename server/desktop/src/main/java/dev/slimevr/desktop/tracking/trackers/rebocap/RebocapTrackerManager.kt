@@ -101,7 +101,47 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		var calibMagStrict: Int? = null
 		@Volatile
 		var calibRfPower: Int? = null
+		// 0x09/0x19 status flags/merge readback + battery voltage (not the signed 13-bit freq sample).
+		@Volatile
+		var statusFlags: Int? = null
+		@Volatile
+		var mergeMode: Int? = null
+		@Volatile
+		var batteryVoltageV: Float? = null
+		@Volatile
+		var batteryRawMv: Int? = null
+		@Volatile
+		var hwByte: Int? = null
+		@Volatile
+		var tailMarker: Int? = null
+		// 0xE9/0xF9 status details: i16 gyro triple, u32 counter, signed frequency-offset sample.
+		@Volatile
+		var statusGyro: IntArray? = null
+		@Volatile
+		var statusCounter: Long? = null
+		@Volatile
+		var freqOffset: Float? = null
+		@Volatile
+		var calib4AValid: Boolean = false
 	}
+
+	/** Dongle receiver hardware/stats from class-D frames (0x0D/0x1D/0x2D/0x3D/0xED/0xFD). */
+	private class ReceiverInfo {
+		@Volatile
+		var firmware: Int? = null
+		@Volatile
+		var hostCfg: Int = 0
+		@Volatile
+		var recordWord: String = ""
+		@Volatile
+		var rfVector: String = ""
+		@Volatile
+		var lastSeen: Long = 0
+		val bankValidity = IntArray(3)
+		val bankSlots = Array(3) { ByteArray(0) }
+		val bankSeen = BooleanArray(3)
+	}
+	private val receiver = ReceiverInfo()
 
 	/** Row-major 3x3 calibration matrices (pos = v>=0 rows, neg = v<0 rows). */
 	private class CalMatrix(val pos: FloatArray, val neg: FloatArray)
@@ -160,16 +200,47 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	private fun processCalibFrame(frame: ByteArray, node: Int) {
 		val st = nodes.computeIfAbsent(node) { NodeState(it) }
 		val sub = (frame[2].toInt() and 0xFF) ushr 4
+		// 0x4A alternate compact offsets: XOR checksum gates the whole frame (incl. flags).
+		if (sub == 4) {
+			var c = 0xA5 xor (frame[4].toInt() and 0xFF)
+			for (i in 5..31) c = c xor (frame[i].toInt() and 0xFF)
+			if ((c and 0xFF) != (frame[32].toInt() and 0xFF)) return
+		}
 		val flags = frame[33].toInt() and 0xFF
 		st.calibLegacyAhrs = (flags and 0x80) != 0
 		val v = flags and 0x7F
 		st.calibMagStrict = if (v <= 40) 41 - v else 39
 		when (sub) {
 			0 -> {
-				val o = parseOffsets0A(frame)
-				st.accOffset = o.copyOfRange(0, 3)
-				st.gyroOffset = o.copyOfRange(3, 6)
-				st.magOffset = o.copyOfRange(6, 9)
+				// A valid 0x4A wins over the periodic 0x0A offset frame in native.
+				if (!st.calib4AValid) {
+					val o = parseOffsets0A(frame)
+					st.accOffset = o.copyOfRange(0, 3)
+					st.gyroOffset = o.copyOfRange(3, 6)
+					st.magOffset = o.copyOfRange(6, 9)
+				}
+			}
+			4 -> {
+				val out = FloatArray(9)
+				var ok = true
+				for (i in 0..8) {
+					val o = 5 + 3 * i
+					val bits = ((frame[o].toInt() and 0xFF) shl 8) or
+						((frame[o + 1].toInt() and 0xFF) shl 16) or
+						((frame[o + 2].toInt() and 0xFF) shl 24)
+					val fv = Float.fromBits(bits)
+					if (!fv.isFinite() || kotlin.math.abs(fv) > 1_000_000f) {
+						ok = false
+						break
+					}
+					out[i] = fv
+				}
+				if (ok) {
+					st.accOffset = out.copyOfRange(0, 3)
+					st.gyroOffset = out.copyOfRange(3, 6)
+					st.magOffset = out.copyOfRange(6, 9)
+					st.calib4AValid = true
+				}
 			}
 			1 -> st.accMat = parseCalMatrix(frame)
 			2 -> {
@@ -629,6 +700,15 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						st.calibMagStrict?.let { sb.append("\"calibMagStrict\":").append(it).append(",") }
 						st.calibRfPower?.let { sb.append("\"calibRfPower\":").append(it).append(",") }
 						st.batteryPct?.let { sb.append("\"batteryPct\":").append(fmt("%.1f", it)).append(",") }
+						st.batteryVoltageV?.let { sb.append("\"batteryVoltageV\":").append(fmt("%.3f", it.toDouble())).append(",") }
+						st.batteryRawMv?.let { sb.append("\"batteryRawMv\":").append(it).append(",") }
+						st.mergeMode?.let { sb.append("\"mergeStatus\":").append(it).append(",") }
+						st.statusFlags?.let { sb.append("\"statusFlags\":").append(it).append(",") }
+						st.freqOffset?.let { sb.append("\"freqOffset\":").append(fmt("%.2f", it.toDouble())).append(",") }
+						st.statusCounter?.let { sb.append("\"statusCounter\":").append(it).append(",") }
+						st.statusGyro?.let { g -> sb.append("\"statusGyro\":[${g[0]},${g[1]},${g[2]}],") }
+						st.hwByte?.let { sb.append("\"hwByte\":").append(it).append(",") }
+						st.tailMarker?.let { sb.append("\"tailMarker\":").append(it).append(",") }
 						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
 						st.fw?.let { sb.append("\"firmware\":").append(it).append(",") }
 						st.chipPad?.let { pad ->
@@ -664,6 +744,19 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					ex.responseBody.use { it.write(bytes) }
 				} catch (e: Exception) {
 					LogManager.warning("[Rebocap] Status API error: ${e.message}")
+				} finally {
+					ex.close()
+				}
+			}
+			server.createContext("/rebocap/receiver") { ex ->
+				try {
+					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
+					ex.responseHeaders.add("Content-Type", "application/json")
+					val bytes = receiverJson().toByteArray(Charsets.UTF_8)
+					ex.sendResponseHeaders(200, bytes.size.toLong())
+					ex.responseBody.use { it.write(bytes) }
+				} catch (e: Exception) {
+					LogManager.warning("[Rebocap] Receiver API error: ${e.message}")
 				} finally {
 					ex.close()
 				}
@@ -1233,11 +1326,61 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		return out
 	}
 
+	private fun processReceiverFrame(frame: ByteArray, now: Long) {
+		// Class-D (low nibble D): body[2]=host cfg, body[3..6]=receiver record word,
+		// body[7..10]=RF vector, body[11..12]=bank selector (0x53/0xA6/0xF9),
+		// body[13..14]=validity mask, body[15..29]=per-node slot bytes (FF sentinel),
+		// body[30..31]=receiver firmware u16 LE. body offsets are frame+2.
+		receiver.hostCfg = frame[4].toInt() and 0xFF
+		receiver.recordWord = (5..8).joinToString("") { "%02x".format(frame[it].toInt() and 0xFF) }
+		receiver.rfVector = (9..12).joinToString("") { "%02x".format(frame[it].toInt() and 0xFF) }
+		val bankByte = frame[13].toInt() and 0xFF
+		val bank = (((bankByte / 83) - 1) % 3 + 3) % 3
+		val validity = (frame[15].toInt() and 0xFF) or ((frame[16].toInt() and 0xFF) shl 8)
+		synchronized(receiver) {
+			receiver.bankValidity[bank] = validity
+			receiver.bankSlots[bank] = frame.copyOfRange(17, 32)
+			receiver.bankSeen[bank] = true
+			receiver.lastSeen = now
+			val fw = (frame[32].toInt() and 0xFF) or ((frame[33].toInt() and 0xFF) shl 8)
+			if (fw in 1..250) receiver.firmware = fw
+		}
+	}
+
+	private fun receiverJson(): String {
+		synchronized(receiver) {
+			val sb = StringBuilder("{")
+			sb.append("\"firmware\":").append(receiver.firmware ?: 0)
+			sb.append(",\"hostCfg\":").append(receiver.hostCfg)
+			sb.append(",\"recordWord\":\"${receiver.recordWord}\"")
+			sb.append(",\"rfVector\":\"${receiver.rfVector}\"")
+			sb.append(",\"lastSeenMs\":").append(if (receiver.lastSeen > 0) System.currentTimeMillis() - receiver.lastSeen else -1L)
+			sb.append(",\"banks\":{")
+			var first = true
+			for (b in 0 until 3) {
+				if (!receiver.bankSeen[b]) continue
+				if (!first) sb.append(",")
+				first = false
+				sb.append("\"$b\":{\"validity\":${receiver.bankValidity[b]},\"slots\":[")
+				sb.append(receiver.bankSlots[b].joinToString(",") { (it.toInt() and 0xFF).toString() })
+				sb.append("]}")
+			}
+			sb.append("}}")
+			return sb.toString()
+		}
+	}
+
 	private fun processFrame(frame: ByteArray, now: Long) {
 		val type = frame[2].toInt() and 0xFF
+		val nibble = type and 0x0F
+		// Dongle receiver diagnostics have body[2] = host cfg (0xC8), not a node id;
+		// handle before the node range guard.
+		if (nibble == 0x0D) {
+			processReceiverFrame(frame, now)
+			return
+		}
 		val node = frame[4].toInt() and 0xFF
 		if (node > 14) return
-		val nibble = type and 0x0F
 
 		// Types with low nibble 9: 0x09/0x19 (chip id + gyro + RSSI) and
 		// 0xE9/0xF9 (status: battery + firmware version).
@@ -1260,6 +1403,21 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 				val gz = frame[8].toInt()
 				st.gyroRaw = intArrayOf(gx, gy, gz)
 				calibrator.onGyro(node, gx, gy, gz)
+				// body[7] = status flags (bit0, merge-mode bits1..3, bit4 battery-normalise, ...).
+				val flags = frame[9].toInt() and 0xFF
+				st.statusFlags = flags
+				st.mergeMode = (flags ushr 1) and 0x07
+				// body[9..10] (frame[11..12]) = battery voltage sample (u16 LE, mV).
+				val mv = u16(frame, 11)
+				var voltage = mv / 1000f
+				if ((flags and 0x10) != 0) voltage = RebocapBattery.normalizeVoltage(voltage)
+				st.batteryRawMv = mv
+				st.batteryVoltageV = voltage
+				val pct = RebocapBattery.voltageToPercent(voltage)
+				st.batteryPct = pct
+				st.tracker?.batteryLevel = pct
+				st.hwByte = frame[32].toInt() and 0xFF
+				st.tailMarker = frame[33].toInt() and 0xFF
 			}
 			// body[8] (frame[10]) is the signed RSSI indicator; native computes
 			// EWMA(0.7/0.3) of (value - 110) in dBm.
@@ -1278,12 +1436,15 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					st.device?.firmwareVersion = "rebocap-dongle-t$ver"
 					LogManager.info("[Rebocap] Node $node firmware version $ver")
 				}
-				// body[0x15..0x16] (frame[23..24]) = signed 13-bit battery value, x0.05 = percent.
-				val raw = i16(frame, 23)
-				val vb = (raw shl 19) shr 19
-				val pct = (vb * 0.05f).coerceIn(0f, 100f)
-				st.batteryPct = pct
-				st.tracker?.batteryLevel = pct
+				// body[0x0b..0x10] (frame[13..18]) = i16 gyro triple; body[0x11..0x14]
+				// (frame[19..22]) = u32 counter; body[0x15..0x16] (frame[23..24]) = signed
+				// frequency-offset sample (NOT battery percent). Native smooths it 0.95/0.05.
+				st.statusGyro = intArrayOf(i16(frame, 13), i16(frame, 15), i16(frame, 17))
+				st.statusCounter = (frame[19].toLong() and 0xFF) or ((frame[20].toLong() and 0xFF) shl 8) or
+					((frame[21].toLong() and 0xFF) shl 16) or ((frame[22].toLong() and 0xFF) shl 24)
+				val rawFreq = i16(frame, 23)
+				val prevFreq = st.freqOffset
+				st.freqOffset = if (prevFreq == null) rawFreq.toFloat() else 0.95f * prevFreq + 0.05f * rawFreq
 			}
 			return
 		}
@@ -1338,7 +1499,7 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 		val uy = calMag?.get(1)?.times(100f) ?: (my * MAG_UT_SCALE)
 		val uz = calMag?.get(2)?.times(100f) ?: (mz * MAG_UT_SCALE)
 		st.magUT = floatArrayOf(ux, uy, uz)
-		tracker.setMagVector(Vector3(ux * 10f, uy * 10f, uz * 10f)) // 1 uT = 0.1 mGauss
+		tracker.setMagVector(Vector3(ux * 10f, uy * 10f, uz * 10f)) // 1 uT = 10 mGauss
 		calibrator.onMag(node, mx.toDouble(), my.toDouble(), mz.toDouble())
 
 		// Clean onboard quaternion (body -> earth, Z-up, scale 30000).

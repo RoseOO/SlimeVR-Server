@@ -25,6 +25,10 @@ command) and are not supported until re-verified.
   - all 15 logical node slots (0–14) with default body-part mapping (0 waist, 1–4 legs, 5–6 feet, 7 chest, 8 head, 9–14 arms/hands)
   - un-whitening of the `0x18` live IMU stream with the node's 16-byte chip ID, norm validation, clean quaternion output with the corrected axis convention
   - magnetometer vector (µT) coloured green/yellow/red relative to the average of active Rebocap trackers (like the Rebocap app: green ≤10%, yellow ≤25%, red >25% deviation; also listed on the Home panel), battery percentage and RSSI fed into SlimeVR's normal tracker data / UI
+  - **battery voltage** from `0x09/0x19` `body[9..10]` (u16 LE mV, native flag-bit4 normalization lookup ported from the native core) converted to percentage with a LiPo OCV curve; voltage shown in the tracker card. The `0xE9/0xF9` signed 13-bit sample is a **frequency offset**, not battery percent (shown separately), alongside status gyro and counter
+  - **status readback**: merge mode from `0x09/0x19` `body[7]` bits1..3, status flags, reported RGB, `mag_scale`, RF power and calibration offsets/matrices from periodic frames
+  - **receiver (dongle) diagnostics**: class-D frames (`0x0D/0x1D/0x2D/0x3D/0xED/0xFD`) parsed into receiver firmware, RF vector, record word and the three per-slot banks (API `GET /rebocap/receiver`, summary on the Home panel)
+  - `0x08`/`0x98` IMU variants accepted (same low-nibble-8 decode); `0x4A` alternate compact offsets parsed with checksum and preferred over `0x0A` when valid
   - hardware details shown in the Rebocap tracker card: Telink TLSR9218 (B91, RISC-V) MCU (SlimeVR `MCUType.TELINK`), ST LSM6DSR-family IMU (WHO_AM_I `0x6B`), and both supported magnetometer variants (LIS2MDL/IIS2MDC or MMC3680KJ/MMC3630KJ)
   - linear acceleration fed to SlimeVR's tap detection (Rebocap's ±8 g accelerometer uses a per-tracker tap gain/window; other trackers unaffected)
 - **Per-tracker RGB LED colour** in the SlimeVR tracker settings page (colour picker + Apply), persisted in `%APPDATA%\dev.slimevr.SlimeVR\rebocap-rgb.txt`.
@@ -47,7 +51,8 @@ command) and are not supported until re-verified.
 |---|---|
 | `GET /rebocap/rgb` | current RGB colours per node |
 | `POST /rebocap/rgb?node=N&r=R&g=G&b=B` | set a node's LED colour |
-| `GET /rebocap/status` | per-node mag (µT) + quality level (`magLevel` green/yellow/red, `magAverageUT`), tracker-reported calibration (offsets, matrices, `magScale`), battery %, RSSI, firmware, chip ID, linear accel, connection |
+| `GET /rebocap/status` | per-node mag (µT) + quality level (`magLevel` green/yellow/red, `magAverageUT`), tracker-reported calibration (offsets, matrices, `magScale`), battery % (`batteryVoltageV`, `batteryRawMv`), `mergeStatus`, `freqOffset`, `statusCounter`/`statusGyro`/`statusFlags`, RSSI, firmware, chip ID, linear accel, connection |
+| `GET /rebocap/receiver` | dongle receiver diagnostics from class-D frames: firmware, RF vector, record word, per-bank validity + slot bytes |
 | `POST /rebocap/identify?node=N&seconds=8` | blink red/blue |
 | `POST /rebocap/calibrate?type=gyro|mag&node=N|−1&seconds=S` | start calibration (node −1 = all trackers) |
 | `GET /rebocap/calibration` | active calibration task + last results |

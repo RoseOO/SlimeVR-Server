@@ -28,6 +28,15 @@ type RebocapNodeStatus = {
   firmware?: number;
 };
 
+type RebocapReceiver = {
+  firmware?: number;
+  hostCfg?: number;
+  recordWord?: string;
+  rfVector?: string;
+  lastSeenMs?: number;
+  banks?: Record<string, { validity: number; slots: number[] }>;
+};
+
 const NODE_LABELS: Record<number, string> = {
   0: 'Waist',
   1: 'Left Upper Leg',
@@ -62,6 +71,7 @@ export function RebocapCalibrationPanel() {
     string,
     RebocapNodeStatus
   > | null>(null);
+  const [receiver, setReceiver] = useState<RebocapReceiver | null>(null);
   const [msg, setMsg] = useState('');
   const [rfPower, setRfPower] = useState('10');
 
@@ -78,6 +88,12 @@ export function RebocapCalibrationPanel() {
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!cancelled && data) setNodeStatus(data);
+        })
+        .catch(() => undefined);
+      fetch('http://127.0.0.1:21111/rebocap/receiver')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setReceiver(data);
         })
         .catch(() => undefined);
     };
@@ -267,6 +283,21 @@ export function RebocapCalibrationPanel() {
             Relative comparison like the Rebocap app: green = within 10% of the
             active-tracker average, yellow = within 25%, red = more than 25%
             off (check for magnets/metal or run a magnetometer calibration).
+          </Typography>
+        </div>
+      )}
+      {receiver && (receiver.firmware || receiver.rfVector) && (
+        <div className="flex flex-col gap-1">
+          <Typography variant="section-title">
+            Receiver (dongle) diagnostics
+          </Typography>
+          <Typography>
+            Firmware: {receiver.firmware ? `v${receiver.firmware}` : '--'} · RF
+            vector: {receiver.rfVector || '--'} · record:{' '}
+            {receiver.recordWord || '--'}
+            {receiver.banks
+              ? ` · banks: ${Object.keys(receiver.banks).join(', ')}`
+              : ''}
           </Typography>
         </div>
       )}

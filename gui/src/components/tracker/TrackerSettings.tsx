@@ -306,6 +306,15 @@ export function TrackerSettingsPage() {
     lastSeenMs?: number;
     firmware?: number;
     batteryPct?: number;
+    batteryVoltageV?: number;
+    batteryRawMv?: number;
+    mergeStatus?: number;
+    statusFlags?: number;
+    freqOffset?: number;
+    statusCounter?: number;
+    statusGyro?: number[];
+    hwByte?: number;
+    tailMarker?: number;
     rssiDbm?: number;
     chipId?: string;
   } | null>(null);
@@ -671,7 +680,11 @@ export function TrackerSettingsPage() {
                     <Typography>Battery</Typography>
                     <Typography>
                       {rebocapStatus.batteryPct != null
-                        ? `${rebocapStatus.batteryPct.toFixed(0)}%`
+                        ? `${rebocapStatus.batteryPct.toFixed(0)}%${
+                            rebocapStatus.batteryVoltageV != null
+                              ? ` (${rebocapStatus.batteryVoltageV.toFixed(2)} V)`
+                              : ''
+                          }`
                         : '--'}
                     </Typography>
                   </div>
@@ -866,6 +879,54 @@ export function TrackerSettingsPage() {
                           negDiag={rebocapStatus.magTransNegDiag}
                         />
                       </div>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Battery voltage (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.batteryVoltageV != null
+                          ? `${rebocapStatus.batteryVoltageV.toFixed(3)} V${
+                              rebocapStatus.batteryRawMv != null
+                                ? ` (raw ${rebocapStatus.batteryRawMv} mV)`
+                                : ''
+                            }`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Merge status (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.mergeStatus != null
+                          ? `${rebocapStatus.mergeStatus} (${
+                              ['9-axis', '6-axis', 'gyro only', '6-axis new', '9-axis new'][
+                                rebocapStatus.mergeStatus
+                              ] ?? 'unknown'
+                            })`
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Frequency offset (tracker)</Typography>
+                      <Typography>
+                        {rebocapStatus.freqOffset != null
+                          ? rebocapStatus.freqOffset.toFixed(1)
+                          : '--'}
+                      </Typography>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <Typography>Status flags / counter / gyro</Typography>
+                      <Typography>
+                        {rebocapStatus.statusFlags != null
+                          ? `0x${rebocapStatus.statusFlags
+                              .toString(16)
+                              .padStart(2, '0')}`
+                          : '--'}
+                        {rebocapStatus.statusCounter != null
+                          ? ` / ${rebocapStatus.statusCounter}`
+                          : ''}
+                        {rebocapStatus.statusGyro
+                          ? ` / ${rebocapStatus.statusGyro.join(', ')}`
+                          : ''}
+                      </Typography>
                     </div>
                     <div className="flex justify-between gap-2">
                       <Typography>LED reported by tracker</Typography>
