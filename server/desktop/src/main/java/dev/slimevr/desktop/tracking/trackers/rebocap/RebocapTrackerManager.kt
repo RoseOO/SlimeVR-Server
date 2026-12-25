@@ -215,7 +215,10 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 	/** Called when a 0x09/0x19 chip-id frame arrives: detects the tracker under its new node ID. */
 	private fun handleNodeIdFrame(node: Int, pad: ByteArray) {
 		val job = synchronized(nodeIdLock) { nodeIdJob } ?: return
-		if (job.phase != 1) return
+		// The tracker can switch IDs immediately after the first frame, while we are still
+		// in phase 0 (sending the extra copies). Migrate on the first matching frame in any
+		// active phase so a duplicate tracker is never created for the new ID.
+		if (job.phase == 2) return
 		if (node != job.newId || !pad.contentEquals(job.chipId)) return
 		finishNodeIdJob(job, true, 0)
 	}
