@@ -440,14 +440,6 @@ export function TrackerSettingsPage() {
     ) {
       return;
     }
-    if (
-      action === 'restart' &&
-      !window.confirm(
-        'Restart this tracker?\n\nOn firmware v19 the restart command can halt the tracker like a power-off; a physical button press may be required.'
-      )
-    ) {
-      return;
-    }
     postRebocap(`/rebocap/power?node=${rebocapNode}&action=${action}`);
   };
 
@@ -712,7 +704,7 @@ export function TrackerSettingsPage() {
                 <Typography>Power:</Typography>
                 <button
                   type="button"
-                  title="Send the 0x27 dongle host-presence heartbeat. Trackers halted by Power off or Restart need a physical power-on."
+                  title="Send the 0x27 dongle host-presence heartbeat. Trackers switched off with Power off need a physical power-on."
                   onClick={() => rebocapPower('wake')}
                   className="bg-background-50 hover:bg-background-40 px-2 py-1 rounded-md text-sm"
                 >
