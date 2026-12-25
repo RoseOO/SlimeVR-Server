@@ -118,6 +118,12 @@ enum class MCUType(val id: UInt) {
 	HARITORA(8u),
 	NRF52(9u),
 	NRF54L(10u),
+
+	/**
+	 * Telink TLSR9218 (B91 family, RISC-V). Local SlimeVR extension; the upstream
+	 * SolarXR McuType enum currently ends at NRF54L (10).
+	 */
+	TELINK(11u),
 	DEV_RESERVED(250u),
 	;
 

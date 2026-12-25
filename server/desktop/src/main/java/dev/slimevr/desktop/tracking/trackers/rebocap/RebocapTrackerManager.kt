@@ -448,6 +448,18 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 					ex.responseHeaders.add("Access-Control-Allow-Origin", "*")
 					ex.responseHeaders.add("Content-Type", "application/json")
 					val sb = StringBuilder("{")
+					// Magnetometer quality colours like the Rebocap app: compare each node's
+					// field magnitude with the average of all active nodes in the session.
+					// (green within 10%, yellow within 25%, red beyond 25% deviation).
+					val magByNode = HashMap<Int, Double>()
+					for ((n, st) in nodes) {
+						val m = st.magUT ?: continue
+						if (st.tracker?.status != TrackerStatus.OK) continue
+						magByNode[n] = kotlin.math.sqrt(
+							(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).toDouble(),
+						)
+					}
+					val avgMag = if (magByNode.isEmpty()) 0.0 else magByNode.values.average()
 					var first = true
 					for ((n, st) in nodes.entries.sortedBy { it.key }) {
 						val tr = st.tracker ?: continue
@@ -456,12 +468,24 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 						sb.append("\"$n\":{")
 						val m = st.magUT
 						if (m != null) {
-							val mag = kotlin.math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+							val mag = kotlin.math.sqrt(
+								(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).toDouble(),
+							)
 							sb.append("\"magUT\":[")
 								.append(fmt("%.2f", m[0])).append(",")
 								.append(fmt("%.2f", m[1])).append(",")
 								.append(fmt("%.2f", m[2])).append("],")
 							sb.append("\"magMagnitudeUT\":").append(fmt("%.2f", mag)).append(",")
+							if (avgMag > 0.0) {
+								val dev = kotlin.math.abs(mag - avgMag) / avgMag
+								val level = when {
+									dev <= 0.10 -> "green"
+									dev <= 0.25 -> "yellow"
+									else -> "red"
+								}
+								sb.append("\"magLevel\":\"$level\",")
+								sb.append("\"magAverageUT\":").append(fmt("%.2f", avgMag)).append(",")
+							}
 						}
 						st.batteryPct?.let { sb.append("\"batteryPct\":").append(fmt("%.1f", it)).append(",") }
 						st.rssi?.let { sb.append("\"rssiDbm\":").append(it).append(",") }
@@ -1157,7 +1181,9 @@ class RebocapTrackerManager(name: String, private val trackersConsumer: Consumer
 			hasRotation = true,
 			hasAcceleration = true,
 			userEditable = true,
-			imuType = IMUType.UNKNOWN,
+			// ST LSM6DSR-family IMU confirmed by firmware WHO_AM_I (SPI reg 0x0F == 0x6B);
+			// LSM6DSR is the leading candidate in the hardware analysis.
+			imuType = IMUType.LSM6DSR,
 			allowFiltering = true,
 			allowReset = true,
 			allowMounting = true,

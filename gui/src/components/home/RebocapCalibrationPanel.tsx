@@ -20,12 +20,48 @@ type CalibStatus = {
   last: Record<string, CalibLast>;
 };
 
+type RebocapNodeStatus = {
+  magMagnitudeUT?: number;
+  magLevel?: 'green' | 'yellow' | 'red';
+  magAverageUT?: number;
+  connected?: boolean;
+  firmware?: number;
+};
+
+const NODE_LABELS: Record<number, string> = {
+  0: 'Waist',
+  1: 'Left Upper Leg',
+  2: 'Right Upper Leg',
+  3: 'Left Lower Leg',
+  4: 'Right Lower Leg',
+  5: 'Left Foot',
+  6: 'Right Foot',
+  7: 'Chest',
+  8: 'Head',
+  9: 'Left Upper Arm',
+  10: 'Right Upper Arm',
+  11: 'Left Lower Arm',
+  12: 'Right Lower Arm',
+  13: 'Left Hand',
+  14: 'Right Hand',
+};
+
+const MAG_COLORS: Record<string, string> = {
+  green: '#4ade80',
+  yellow: '#facc15',
+  red: '#f87171',
+};
+
 /**
  * Home-screen panel for running Rebocap sensor calibration on ALL connected
  * Rebocap trackers at once (gyro zero-bias and magnetometer ellipsoid fit).
  */
 export function RebocapCalibrationPanel() {
   const [status, setStatus] = useState<CalibStatus | null>(null);
+  const [nodeStatus, setNodeStatus] = useState<Record<
+    string,
+    RebocapNodeStatus
+  > | null>(null);
   const [msg, setMsg] = useState('');
   const [rfPower, setRfPower] = useState('10');
 
@@ -36,6 +72,12 @@ export function RebocapCalibrationPanel() {
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!cancelled && data) setStatus(data);
+        })
+        .catch(() => undefined);
+      fetch('http://127.0.0.1:21111/rebocap/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setNodeStatus(data);
         })
         .catch(() => undefined);
     };
@@ -175,6 +217,47 @@ export function RebocapCalibrationPanel() {
           (0–18, default 10; wire = 28 − value)
         </Typography>
       </div>
+      {nodeStatus && Object.keys(nodeStatus).length > 0 && (
+        <div className="flex flex-col gap-1">
+          <Typography variant="section-title">
+            Magnetic field (µT, relative to active trackers)
+          </Typography>
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            {Object.entries(nodeStatus)
+              .sort(([a], [b]) => Number(a) - Number(b))
+              .map(([id, st]) => {
+                const n = Number(id);
+                const mag = st.magMagnitudeUT;
+                return (
+                  <span
+                    key={id}
+                    style={{
+                      color: st.magLevel ? MAG_COLORS[st.magLevel] : undefined,
+                    }}
+                    title={
+                      st.magAverageUT != null
+                        ? `Session average: ${st.magAverageUT.toFixed(
+                            1
+                          )} µT (green ≤10%, yellow ≤25%, red >25% deviation)`
+                        : undefined
+                    }
+                  >
+                    Node {n}
+                    {NODE_LABELS[n] ? ` (${NODE_LABELS[n]})` : ''}:{' '}
+                    {mag != null && st.connected !== false
+                      ? `${mag.toFixed(0)} µT`
+                      : '–'}
+                  </span>
+                );
+              })}
+          </div>
+          <Typography color="secondary">
+            Relative comparison like the Rebocap app: green = within 10% of the
+            active-tracker average, yellow = within 25%, red = more than 25%
+            off (check for magnets/metal or run a magnetometer calibration).
+          </Typography>
+        </div>
+      )}
       {active ? (
         <Typography>
           {active.type === 'gyro'

@@ -5,12 +5,27 @@ This fork of [SlimeVR-Server](https://github.com/SlimeVR/SlimeVR-Server) adds na
 **Reverse-engineering repo (protocol notes, captures, decrypted firmware, analysis tools):**
 <https://github.com/RoseOO/Rebocap-RE>
 
+## Targeted firmware
+
+| Device | Target firmware | Notes |
+|---|---|---|
+| **Tracker** | **v19** | All live tests (streaming, calibration, power/RF/AHRS controls, LED, taps, node-ID change) were done on tracker fw v19. Older v7-v18 trackers use the same frame family but are not individually verified; anything newer than v19 is untested. |
+| **Dongle / receiver** | **v10** | USB `VID_248A:PID_8002` (WinUSB). The native reader targets the dongle v10 USB frames (`0x09` status/chip-ID + XOR-whitened `0x18` IMU stream). Dongle v9 is also understood from captures; other versions are untested. |
+
+**Updating firmware:** SlimeVR does **not** flash or update Rebocap firmware. Dongle and
+tracker firmware updates have to be done in the official **Rebocap beta app** (the beta
+channel, e.g. `Release_V02_Beta03.4.1`; the stable app may not include the newer
+receiver/tracker firmware). After updating, verify the versions: a tracker newer than
+v19 or a dongle newer than v10 may change the protocol (including the node-ID
+command) and are not supported until re-verified.
+
 ## Features
 
 - **Native tracker reader** (`RebocapTrackerManager` / `RebocapDongle` / `RebocapDevice`):
   - all 15 logical node slots (0–14) with default body-part mapping (0 waist, 1–4 legs, 5–6 feet, 7 chest, 8 head, 9–14 arms/hands)
   - un-whitening of the `0x18` live IMU stream with the node's 16-byte chip ID, norm validation, clean quaternion output with the corrected axis convention
-  - magnetometer vector (µT), battery percentage and RSSI fed into SlimeVR's normal tracker data / UI
+  - magnetometer vector (µT) coloured green/yellow/red relative to the average of active Rebocap trackers (like the Rebocap app: green ≤10%, yellow ≤25%, red >25% deviation; also listed on the Home panel), battery percentage and RSSI fed into SlimeVR's normal tracker data / UI
+  - hardware details shown in the Rebocap tracker card: Telink TLSR9218 (B91, RISC-V) MCU (SlimeVR `MCUType.TELINK`), ST LSM6DSR-family IMU (WHO_AM_I `0x6B`), and both supported magnetometer variants (LIS2MDL/IIS2MDC or MMC3680KJ/MMC3630KJ)
   - linear acceleration fed to SlimeVR's tap detection (Rebocap's ±8 g accelerometer uses a per-tracker tap gain/window; other trackers unaffected)
 - **Per-tracker RGB LED colour** in the SlimeVR tracker settings page (colour picker + Apply), persisted in `%APPDATA%\dev.slimevr.SlimeVR\rebocap-rgb.txt`.
 - **Identify button**: blinks a tracker's LED red/blue at ~4 Hz for 8 s, then restores the saved colour.

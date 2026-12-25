@@ -13,10 +13,11 @@ import dev.slimevr.tracking.trackers.udp.MagnetometerStatus
  */
 class RebocapDevice(var nodeNumber: Int) : Device(DeviceOrigin.REBOCAP, true) {
 	override var hardwareIdentifier: String = "rebocap:%02X".format(nodeNumber)
-	override var name: String? = "Rebocap"
+	override var name: String? = "Rebocap Tracker"
 	override var manufacturer: String? = "Rebocap"
+	// Telink TLSR9218A/B (B91 family, RISC-V Andes) — local TELINK MCUType extension.
 	override var boardType: BoardType = BoardType.CUSTOM
-	override var mcuType: MCUType = MCUType.UNKNOWN
+	override var mcuType: MCUType = MCUType.TELINK
 
 	fun getTracker(id: Int): Tracker? = trackers[id]
 

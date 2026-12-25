@@ -234,6 +234,8 @@ export function TrackerSettingsPage() {
 
   const [rebocapStatus, setRebocapStatus] = useState<{
     magMagnitudeUT?: number;
+    magLevel?: 'green' | 'yellow' | 'red';
+    magAverageUT?: number;
     magUT?: number[];
     magRaw?: number[];
     gyroRaw?: number[];
@@ -577,11 +579,35 @@ export function TrackerSettingsPage() {
                   <div className="flex justify-between gap-2">
                     <Typography>Magnetometer</Typography>
                     <Typography>
-                      {rebocapStatus.magMagnitudeUT != null
-                        ? `${rebocapStatus.magMagnitudeUT.toFixed(1)} µT (${(rebocapStatus.magUT ?? [])
+                      {rebocapStatus.magMagnitudeUT != null ? (
+                        <span
+                          style={{
+                            color:
+                              rebocapStatus.magLevel === 'green'
+                                ? '#4ade80'
+                                : rebocapStatus.magLevel === 'yellow'
+                                ? '#facc15'
+                                : rebocapStatus.magLevel === 'red'
+                                ? '#f87171'
+                                : undefined,
+                          }}
+                          title={
+                            rebocapStatus.magAverageUT != null
+                              ? `Average across active Rebocap trackers: ${rebocapStatus.magAverageUT.toFixed(
+                                  1
+                                )} µT (green ≤10%, yellow ≤25%, red >25% deviation)`
+                              : undefined
+                          }
+                        >
+                          {`${rebocapStatus.magMagnitudeUT.toFixed(1)} µT (${(
+                            rebocapStatus.magUT ?? []
+                          )
                             .map((v) => v.toFixed(1))
-                            .join(', ')} µT)`
-                        : '--'}
+                            .join(', ')} µT)`}
+                        </span>
+                      ) : (
+                        '--'
+                      )}
                     </Typography>
                   </div>
                   <div className="flex justify-between gap-2">
@@ -614,6 +640,20 @@ export function TrackerSettingsPage() {
                       {rebocapStatus.firmware != null
                         ? `v${rebocapStatus.firmware}`
                         : '--'}
+                    </Typography>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <Typography>MCU</Typography>
+                    <Typography>Telink TLSR9218 (B91, RISC-V)</Typography>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <Typography>IMU</Typography>
+                    <Typography>ST LSM6DSR-family (WHO_AM_I 0x6B)</Typography>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <Typography>Magnetometer</Typography>
+                    <Typography>
+                      LIS2MDL/IIS2MDC (0xA1) or MMC3680KJ/3630KJ (0xA2)
                     </Typography>
                   </div>
                   <div className="flex justify-between gap-2">
