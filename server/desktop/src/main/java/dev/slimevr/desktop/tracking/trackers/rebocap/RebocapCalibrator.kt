@@ -9,10 +9,12 @@ import kotlin.math.sqrt
  * Host-side sensor calibration for Rebocap trackers, mirroring the Rebocap
  * app's two sensor calibration flows:
  *
- *  - gyro: collect stationary raw gyro samples (from the 0x09/0x19 frames) and
- *    send the mean as the zero-rate offset (MsgSyncData cmd 2 / 0x21).
- *    Gyro/accel transformation matrices already stored on the tracker are left
- *    untouched.
+ *  - gyro: collect stationary raw gyro samples (from the 0x09/0x19 frames),
+ *    remap to (y, x, -z), take the mean of samples whose norm is within the
+ *    20th-80th percentile (the app's get_stable_avg), and send it as the
+ *    zero-rate offset (MsgSyncData cmd 2 / 0x21). This matches the app's
+ *    calibrate_gyro_async, which only sends GYRO_OFFSET; acc/gyro
+ *    transformation matrices are factory data and are left untouched.
  *  - magnetometer: collect raw magnetometer samples (un-whitened 0x18 frames)
  *    while the tracker is rotated, fit an ellipsoid (hard/soft iron), then
  *    send MAG_OFFSET (cmd 3 / 0x31: offset + mag_scale) and MAG_SCALE
@@ -25,8 +27,7 @@ class RebocapCalibrator {
 	private data class Request(val type: String, val node: Int, val seconds: Int)
 
 	private class Task(val type: String, val node: Int, val startMs: Long, val endMs: Long, val seconds: Int) {
-		val gyroSum = HashMap<Int, DoubleArray>()
-		val gyroCount = HashMap<Int, Int>()
+		val gyroSamples = HashMap<Int, ArrayList<DoubleArray>>()
 		val magSamples = HashMap<Int, ArrayList<DoubleArray>>()
 		var writing: Int = 0
 	}
@@ -73,11 +74,8 @@ class RebocapCalibrator {
 		val z = -gz.toDouble()
 		synchronized(lock) {
 			if (active !== task) return
-			val sum = task.gyroSum.getOrPut(node) { DoubleArray(3) }
-			sum[0] += x
-			sum[1] += y
-			sum[2] += z
-			task.gyroCount[node] = (task.gyroCount[node] ?: 0) + 1
+			val list = task.gyroSamples.getOrPut(node) { ArrayList() }
+			if (list.size < 20000) list.add(doubleArrayOf(x, y, z))
 		}
 	}
 
@@ -117,16 +115,17 @@ class RebocapCalibrator {
 			val frames = ArrayList<ByteArray>()
 			val messages = ArrayList<String>()
 			val newResults = HashMap<Int, Result>()
-			val nodes = if (task.type == "gyro") task.gyroCount.keys.toList() else task.magSamples.keys.toList()
+			val nodes = if (task.type == "gyro") task.gyroSamples.keys.toList() else task.magSamples.keys.toList()
 			for (node in nodes.sorted()) {
 				if (task.type == "gyro") {
-					val count = task.gyroCount[node] ?: 0
-					val sum = task.gyroSum[node]
-					if (count < 20 || sum == null) {
+					val samples = task.gyroSamples[node] ?: emptyList()
+					val count = samples.size
+					if (count < 10) {
 						newResults[node] = Result("gyro", false, "not enough samples ($count)", now, "{\"ok\":false}")
 						continue
 					}
-					val off = floatArrayOf((sum[0] / count).toFloat(), (sum[1] / count).toFloat(), (sum[2] / count).toFloat())
+					val avg = stableAverage(samples)
+					val off = floatArrayOf(avg[0].toFloat(), avg[1].toFloat(), avg[2].toFloat())
 					frames.add(
 						RebocapMessages.syncData(
 							RebocapMessages.CMD_GYRO_OFFSET,
@@ -209,7 +208,7 @@ class RebocapCalibrator {
 			} else {
 				val now = System.currentTimeMillis()
 				val remaining = ((a.endMs - now).coerceAtLeast(0L)) / 1000.0
-				val samples = if (a.type == "gyro") a.gyroCount.values.sum() else a.magSamples.values.sumOf { it.size }
+				val samples = if (a.type == "gyro") a.gyroSamples.values.sumOf { it.size } else a.magSamples.values.sumOf { it.size }
 				sb.append("{\"type\":\"${a.type}\",\"node\":${a.node},\"remainingSec\":${fmt(remaining)},\"samples\":$samples}")
 			}
 			sb.append(",\"last\":{")
@@ -226,6 +225,47 @@ class RebocapCalibrator {
 
 	private fun fmt(v: Double): String = String.format(Locale.US, "%.6f", v)
 	private fun fmt(v: Float): String = String.format(Locale.US, "%.6f", v.toDouble())
+
+	/** Linear-interpolated percentile (numpy default), p in 0..100. */
+	private fun percentile(values: DoubleArray, p: Double): Double {
+		if (values.isEmpty()) return 0.0
+		val sorted = values.copyOf().also { it.sort() }
+		val pos = (sorted.size - 1) * p / 100.0
+		val lo = kotlin.math.floor(pos).toInt()
+		val hi = kotlin.math.ceil(pos).toInt()
+		if (lo == hi) return sorted[lo]
+		val frac = pos - lo
+		return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+	}
+
+	/** App's get_stable_avg: mean of rows whose norm is within the 20th-80th percentile. */
+	private fun stableAverage(samples: List<DoubleArray>): DoubleArray {
+		val norms = DoubleArray(samples.size) { i ->
+			val s = samples[i]
+			sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2])
+		}
+		val lo = percentile(norms, 20.0)
+		val hi = percentile(norms, 80.0)
+		var n = 0
+		val sum = DoubleArray(3)
+		for (i in samples.indices) {
+			if (norms[i] < lo || norms[i] > hi) continue
+			val s = samples[i]
+			sum[0] += s[0]
+			sum[1] += s[1]
+			sum[2] += s[2]
+			n++
+		}
+		if (n == 0) {
+			for (s in samples) {
+				sum[0] += s[0]
+				sum[1] += s[1]
+				sum[2] += s[2]
+			}
+			n = samples.size
+		}
+		return doubleArrayOf(sum[0] / n, sum[1] / n, sum[2] / n)
+	}
 
 	// ---------------------------------------------------------------- math ----
 
